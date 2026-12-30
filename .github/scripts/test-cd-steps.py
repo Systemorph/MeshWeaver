@@ -2214,20 +2214,16 @@ def promote_latest_problems(workflow_text: str) -> list[str]:
 POINTERS_B_STEP_ID = "pointers_b"
 PB_STAGING = "staging-abc1234-888"
 
-PB_GH_STUB = r'''#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$GH_CALLS"
-case "$*" in
-  *"actions/workflows/main-cd.yml/runs?branch="*)
-    all="$*"; b="${all#*branch=}"; b="${b%%&*}"
-    if [ -n "${PB_GH_FAIL:-}" ]; then echo "gh: HTTP 502" >&2; exit 1; fi
-    for entry in ${PB_FOREIGN_RUNS:-}; do
-      [ "${entry%%=*}" = "$b" ] && printf '%s\n' ${entry#*=} | tr ',' '\n'
-    done
-    exit 0 ;;
-esac
-echo "stub gh: unexpected call $*" >&2
-exit 1
-'''
+# The commit order of the stub: `compare/BASE...HEAD` answers from $PB_ORDER, oldest first.
+PB_GH_STUB = r"""#!/usr/bin/env python3
+import json, os, re, sys
+m = re.search(r"/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)", " ".join(sys.argv))
+order = os.environ.get("PB_ORDER", "").split()
+if not m or os.environ.get("PB_GH_FAIL"):
+    sys.exit("gh: HTTP 502" if m else f"stub gh: unexpected call {sys.argv[1:]}")
+base, head = (order.index(x[:7]) for x in m.groups())
+print(json.dumps({"status": "ahead" if head > base else "behind" if head < base else "identical"}))
+"""
 
 
 def pointers_b_step(root: Path) -> str:
@@ -2238,97 +2234,158 @@ def pointers_b_step(root: Path) -> str:
         die(str(e))
 
 
-def run_pointers_b_step(root: Path, body: str, tester_tags: list[str], line: str, label: str,
-                        moves_latest: str, foreign: str = "", v_plugin: str = LP_VERSION,
-                        gh_fail: bool = False) -> tuple[int, str, list[str], list[str]]:
+# Two overlapping runs of one line: NEW's commit contains OLD's.
+PB_OLD = {"version": "3.1.10399", "staging": "staging-01d1111-887", "sha": "01d1111"}
+PB_OWN = {"version": "3.1.10400", "staging": PB_STAGING, "sha": "abc1234"}
+PB_NEW = {"version": "3.1.10401", "staging": "staging-0e33333-889", "sha": "0e33333"}
+PB_FLOATING = tuple(f"{reg}/{repo}:main" for reg in (LP_ACR, LP_REGISTRY)
+                    for repo in ("memex-migration", "memex-portal-ai", "mw-core-tests", "mw-plugin-test")) + tuple(
+    f"{reg}/mw-plugin-test:{t}" for reg, t in ((LP_ACR, "latest"), (LP_REGISTRY, "latest"),
+                                              ("ghcr.io/systemorph", "latest"), ("ghcr.io/systemorph", "main")))
+
+
+def pb_promoted(run: dict[str, str]) -> dict[str, str]:
+    """What phase A of `run` left: its version tag on the tester."""
+    return {f"{LP_ACR}/mw-plugin-test:{run['version']}": run["staging"]}
+
+
+def pb_moved(run: dict[str, str]) -> dict[str, str]:
+    """What phase B of `run` writes: every floating tag of the line."""
+    return dict.fromkeys(PB_FLOATING, run["staging"])
+
+
+def run_pointers_b_step(root: Path, body: str, run: dict[str, str] = PB_OWN, line: str = "main", moves_latest: str = "true",
+                        before: dict[str, str] | None = None, meanwhile: dict[str, str] | None = None, at: str = "",
+                        order: str = "01d1111 abc1234 0e33333", **knobs: str) -> tuple[int, str, dict[str, str], set[str]]:
+    """(exit, log, the registry afterwards, every ref the STEP wrote). `meanwhile` is what another run
+    writes `at` ("before"/"after" + a pattern) the first write of this step that matches the pattern."""
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        tree = tmp / "tree"
-        scripts = tree / ".github" / "scripts"
+        scripts = tmp / "tree" / ".github" / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("platform-version.py", "cd-line.py", "az_read.py"):
+        for name in ("platform-version.py", "cd-superseded.py", "az_read.py", "ghrest.py", "mirror-image-to-registry.sh"):
             (scripts / name).write_text((root / ".github/scripts" / name).read_text())
-        (tree / ".github" / "delivery-lines.json").write_text((root / ".github/delivery-lines.json").read_text())
-        (scripts / "mirror-image-to-registry.sh").write_text(RECORDING_MIRROR)
+        # The REAL mirror runs; only its admission by the control instance is stubbed.
+        (scripts / "registry-publish-admission.sh").write_text("exit 0\n")
         (scripts / "mirror-image-to-registry.sh").chmod(0o755)
-        binp = tmp / "bin"
-        binp.mkdir()
-        for name, text in (("docker", RECORDING_DOCKER), ("az", AZ_STUB), ("gh", PB_GH_STUB)):
-            (binp / name).write_text(text)
-            (binp / name).chmod(0o755)
-        docker_calls, mirror_calls, summary, gh_calls = tmp / "docker", tmp / "mirror", tmp / "summary", tmp / "gh"
-        for f in (docker_calls, mirror_calls, summary, gh_calls):
-            f.touch()
-        e = dict(os.environ)
-        for knob in ("AZ_FAIL", "AZ_TAGS_FAIL", "PB_GH_FAIL"):
-            e.pop(knob, None)
-        e.update({
-            "PATH": f"{binp}:{e['PATH']}", "DOCKER_CALLS": str(docker_calls), "MIRROR_CALLS": str(mirror_calls),
-            "GH_CALLS": str(gh_calls), "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_TEMP": str(tmp),
-            "GITHUB_REPOSITORY": "Systemorph/MeshWeaver", "GH_TOKEN": "",
-            "AZ_TAGS": "mw-plugin-test=" + ",".join(tester_tags),
-            "V_PLUGIN": v_plugin, "STAGING": PB_STAGING, "SHA": "abc1234",
-            "LINE": line, "LABEL": label, "MOVES_LATEST": moves_latest, "PB_FOREIGN_RUNS": foreign,
-        })
-        if gh_fail:
-            e["PB_GH_FAIL"] = "1"
-        p = subprocess.run(["bash", "-c", body], env=e, cwd=tree, capture_output=True, text=True)
-        return (p.returncode, p.stdout + p.stderr,
-                docker_calls.read_text().splitlines(), mirror_calls.read_text().splitlines())
+        (tmp / "bin").mkdir()
+        for name, text in (("docker", PROMOTE_DOCKER), ("az", PROMOTE_AZ), ("gh", PB_GH_STUB), ("sleep", "#!/bin/sh\n")):
+            (tmp / "bin" / name).write_text(text)
+            (tmp / "bin" / name).chmod(0o755)
+        registry, written = tmp / "tags", tmp / "written"
+        registry.write_text("".join(f"{r} {b}\n" for r, b in {**(before or {}), **pb_promoted(run)}.items()))
+        (tmp / "meanwhile").write_text("".join(f"{r} {b}\n" for r, b in (meanwhile or {}).items()))
+        written.touch()
+        when, _, pattern = at.partition(" ")
+        env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "REGISTRY_TAGS": str(registry),
+               "WRITTEN": str(written), "MEANWHILE": str(tmp / "meanwhile") if at else "", "MEANWHILE_WHEN": when,
+               "MEANWHILE_AT": pattern, "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "RUNNER_TEMP": str(tmp),
+               "GITHUB_REPOSITORY": "Systemorph/MeshWeaver", "GH_TOKEN": "", "PB_ORDER": order,
+               "V_PLUGIN": run["version"], "STAGING": run["staging"], "SHA": run["sha"], "TARGET": run["sha"] + "0" * 33,
+               "MAJOR": "3", "LINE": line, "LABEL": line, "MOVES_LATEST": moves_latest, **knobs}
+        p = subprocess.run(["bash", "-c", body], env=env, cwd=tmp / "tree", capture_output=True, text=True)
+        return (p.returncode, p.stdout + p.stderr, dict(r.split() for r in registry.read_text().splitlines()),
+                set(written.read_text().split()))
 
 
 def run_pointers_b_cases(root, case) -> None:
     body = pointers_b_step(root)
-    if "cd-line.py line-max-ordinal" not in body or "MOVES_LATEST" not in body:
-        die(f"step `{POINTERS_B_STEP_ID}` no longer reads the line's own sets or its `movesLatest` — "
+    if "cd-superseded.py --holder" not in body or "MOVES_LATEST" not in body:
+        die(f"step `{POINTERS_B_STEP_ID}` no longer asks which set holds the floating tags or its `movesLatest` — "
             "these cases would pass vacuously")
-    own = [LP_VERSION, "3.1.10399", PB_STAGING, "main", "latest"]
 
-    def refs(docker: list[str], mirror: list[str]) -> set[str]:
-        out = set()
-        for c in docker:
-            words = c.split()
-            out.update(words[i + 1] for i, w in enumerate(words) if w == "--tag" and i + 1 < len(words))
-        for c in mirror:
-            out.update(c.split()[1:])
-        return out
-
-    rc, log, docker, mirror = run_pointers_b_step(root, body, own, "main3", "main3", "false")
-    r3 = refs(docker, mirror)
+    rc, log, tags, r3 = run_pointers_b_step(root, body, line="main3", moves_latest="false")
     case("promote (line main3): moves `main3` on every repository of the set, in ACR, cr and GHCR",
-         rc == 0 and all(f"{LP_ACR}/{repo}:main3" in r3 for repo in ("memex-migration", "memex-portal-ai", "mw-core-tests", "mw-plugin-test"))
-         and f"{LP_REGISTRY}/mw-plugin-test:main3" in r3 and "ghcr.io/systemorph/mw-plugin-test:main3" in r3,
-         f"rc={rc} refs={sorted(r3)} log={log}")
+         rc == 0 and all(f"{reg}/{repo}:main3" in r3 for reg in (LP_ACR, LP_REGISTRY) for repo in PROMOTE_SET)
+         and "ghcr.io/systemorph/mw-plugin-test:main3" in r3, f"rc={rc} refs={sorted(r3)} log={log}")
     case("promote (line main3) writes `latest` NOWHERE — not ACR, not cr, not GHCR (it does not move it)",
          rc == 0 and not any(r.endswith(":latest") for r in r3), f"refs={sorted(r3)}")
     case("promote (line main3) never writes the `main` label",
          rc == 0 and not any(r.endswith(":main") for r in r3), f"refs={sorted(r3)}")
-    rc, log, docker, mirror = run_pointers_b_step(root, body, own, "main", "main", "true")
-    rm = refs(docker, mirror)
-    case("promote (line main, moves `latest`): `main` plus the tester's `latest` in ACR, cr and GHCR — unchanged",
-         rc == 0 and {f"{LP_ACR}/mw-plugin-test:latest", f"{LP_REGISTRY}/mw-plugin-test:latest",
-                      "ghcr.io/systemorph/mw-plugin-test:latest", f"{LP_ACR}/memex-portal-ai:main"} <= rm
-         and not any(r.endswith(":latest") and "mw-plugin-test" not in r for r in rm), f"rc={rc} refs={sorted(rm)}")
+    own = {f"ghcr.io/systemorph/mw-plugin-test:{t}" for t in (PB_OWN["version"], PB_OWN["sha"])}
+    rc, log, tags, rm = run_pointers_b_step(root, body)
+    case("promote (line main, moves `latest`): exactly the label, the tester's `latest` and its own GHCR tags",
+         rc == 0 and rm == set(PB_FLOATING) | own and pb_moved(PB_OWN).items() <= tags.items(), f"rc={rc} refs={sorted(rm)} log={log}")
     leaky = body.replace('if [ "$MOVES_LATEST" = "true" ]; then', 'if true; then', 1)
-    rc, log, docker, mirror = run_pointers_b_step(root, leaky, own, "main3", "main3", "false")
+    rc, log, tags, refs = run_pointers_b_step(root, leaky, line="main3", moves_latest="false")
     case("MUTATION CONTROL — with the `movesLatest` gate removed, main3's promote DOES tag `latest` (the case above can fail)",
-         leaky != body and any(r.endswith("mw-plugin-test:latest") for r in refs(docker, mirror)),
-         f"mutation applied={leaky != body}")
-    # never-backwards, per line: another line's newer set does not hold this line's label back …
-    newer_other = ["3.1.10450"] + own
-    rc, log, docker, mirror = run_pointers_b_step(root, body, newer_other, "main3", "main3", "false",
-                                                  foreign="main=10450")
-    case("a NEWER set of the OTHER line (its run listed) does not hold main3's label back",
-         rc == 0 and any(r.endswith("memex-portal-ai:main3") for r in refs(docker, mirror)), f"rc={rc} log={log}")
-    rc, log, docker, mirror = run_pointers_b_step(root, body, newer_other, "main3", "main3", "false")
-    case("… while a newer set NOT from another line (same line) still holds it (never backwards)",
-         rc == 0 and not any(r.endswith(":main3") for r in refs(docker, mirror)), f"rc={rc} log={log}")
-    rc, log, docker, mirror = run_pointers_b_step(root, body, own, "main3", "main3", "false", gh_fail=True)
-    case("an unreadable list of the other lines' runs moves NOTHING (fail-closed)",
-         rc != 0 and not docker and not mirror, f"rc={rc} docker={docker}")
-    rc, log, docker, mirror = run_pointers_b_step(root, body, own, "main3", "main3", "")
-    case("an empty MOVES_LATEST moves NOTHING (never a guess whether the line moves `latest`)",
-         rc != 0 and not docker and not mirror, f"rc={rc}")
+         leaky != body and any(r.endswith("mw-plugin-test:latest") for r in refs), f"mutation applied={leaky != body}")
+    # never backwards, per line: another line's newer set does not hold this line's label back …
+    other_line = {f"{LP_ACR}/mw-plugin-test:4.0.10450": "staging-0e33333-889"}
+    rc, log, tags, refs = run_pointers_b_step(root, body, line="main3", moves_latest="false", before=other_line)
+    case("a NEWER set of the OTHER line does not hold main3's label back",
+         rc == 0 and tags.get(f"{LP_ACR}/memex-portal-ai:main3") == PB_STAGING, f"rc={rc} log={log}")
+    rc, log, tags, refs = run_pointers_b_step(root, body, before={**pb_promoted(PB_NEW), **pb_moved(PB_NEW)})
+    case("… while a newer set of the same line holds every floating tag; only this set's own GHCR version is written",
+         rc == 0 and pb_moved(PB_NEW).items() <= tags.items()
+         and refs == {f"ghcr.io/systemorph/mw-plugin-test:{PB_OWN['version']}"}, f"rc={rc} refs={refs} log={log}")
+    rc, log, tags, refs = run_pointers_b_step(root, body, before={**pb_promoted(PB_OLD), **pb_moved(PB_OLD)})
+    case("a floating tag of an OLDER set moves forward", rc == 0 and pb_moved(PB_OWN).items() <= tags.items(), f"rc={rc} log={log}")
+    late = {**PB_OLD, "version": "3.1.10402"}
+    rc, log, tags, refs = run_pointers_b_step(root, body, before={**pb_promoted(late), **pb_moved(late)})
+    case("… also when the older commit was published under a HIGHER number: the commits decide",
+         rc == 0 and pb_moved(PB_OWN).items() <= tags.items(), f"rc={rc} log={log}")
+    for what, knobs in (("commit order", {"PB_GH_FAIL": "1"}), ("tag listing", {"AZ_FAIL": "1"})):
+        rc, log, tags, refs = run_pointers_b_step(root, body, before=pb_promoted(PB_NEW), **knobs)
+        case(f"an unreadable {what} moves NOTHING (fail-closed)", rc != 0 and not refs, f"rc={rc} refs={refs} log={log}")
+    rc, log, tags, refs = run_pointers_b_step(root, body, moves_latest="")
+    case("an empty MOVES_LATEST moves NOTHING (never a guess whether the line moves `latest`)", rc != 0 and not refs, f"rc={rc}")
+
+    # ── #10494: two runs overlap. The other run's writes land in the middle of this step. ──
+    first, last = rf"{LP_ACR}/memex-migration:main ", r"ghcr\.io/systemorph/mw-plugin-test:main "
+    middle = rf"{LP_REGISTRY}/memex-portal-ai:main "
+    whole_new = {**pb_promoted(PB_NEW), **pb_moved(PB_NEW)}
+    for where, at in (("before this run's first write", f"before {first}"), ("in the middle of its writes", f"after {middle}"),
+                      ("after its last write", f"after {last}")):
+        rc, log, tags, refs = run_pointers_b_step(root, body, meanwhile=whole_new, at=at)
+        case(f"overlap, the NEWER run promotes {where}: every floating tag ends on the newer build, and the log says so",
+             rc == 0 and pb_moved(PB_NEW).items() <= tags.items() and "putting the newer one back" in log
+             and tags.get(f"ghcr.io/systemorph/mw-plugin-test:{PB_OWN['sha']}") == PB_STAGING,
+             f"rc={rc} tags={ {k: v for k, v in tags.items() if k in PB_FLOATING} } log={log}")
+        rc, log, tags, refs = run_pointers_b_step(root, body, before=pb_promoted(PB_OLD), meanwhile=pb_moved(PB_OLD), at=at)
+        case(f"overlap, the OLDER run writes {where}: every floating tag ends on this newer build, and the run is green",
+             rc == 0 and pb_moved(PB_OWN).items() <= tags.items(), f"rc={rc} log={log}")
+    # The newer set exists, but not every image of it is in every registry: hands off, in both directions.
+    halfway = {**pb_promoted(PB_NEW), f"{LP_ACR}/memex-migration:main": PB_NEW["staging"]}
+    before_run = {**pb_promoted(PB_OLD), **pb_moved(PB_OLD)}
+    rc, log, tags, refs = run_pointers_b_step(root, body, before=before_run, meanwhile=halfway, at=f"after {first}")
+    untouched = {r: b for r, b in tags.items() if r in PB_FLOATING and r.rsplit("/", 1)[1] != "memex-migration:main"}
+    case("overlap, the newer set's images are not all verified yet: this run writes no further floating tag, neither its own nor the newer one",
+         rc == 0 and "left to the newer run" in log and tags[f"{LP_ACR}/memex-migration:main"] == PB_NEW["staging"]
+         and set(untouched.values()) == {PB_OLD["staging"]}, f"rc={rc} tags={tags} log={log}")
+    left = {r: b for r, b in tags.items() if r in PB_FLOATING}
+    rc, log, tags, refs = run_pointers_b_step(root, body, run=PB_NEW, before={**pb_promoted(PB_OWN), **left})
+    case("… and the newer run then moves every one of them itself", rc == 0 and pb_moved(PB_NEW).items() <= tags.items(), f"rc={rc} log={log}")
+    rc, log, tags, refs = run_pointers_b_step(root, body, meanwhile=whole_new, at=f"after {last}", MISSING=PB_NEW["staging"])
+    case("overlap, an image of the newer set cannot be read back: the tags are left alone and the log says so",
+         rc == 0 and "left to the newer run" in log and "putting the newer one back" not in log, f"rc={rc} log={log}")
+    rc, log, tags, refs = run_pointers_b_step(root, body, meanwhile={f"{LP_ACR}/mw-core-tests:main": "staging-bad0000-1"},
+                                              at=rf"after {LP_ACR}/mw-core-tests:main ", MEANWHILE_ALWAYS="1")
+    case("a floating tag that never keeps the newest set is RED, never reported as moved",
+         rc != 0 and "do not settle" in log, f"rc={rc} log={log}")
+    # The mirror's own check is relaxed for this caller alone.
+    copy = f'.github/scripts/mirror-image-to-registry.sh "{LP_ACR}/memex-portal-ai:{PB_STAGING}" "{LP_REGISTRY}/memex-portal-ai:abc1234"'
+    for floating, expected in (("", 1), ("true", 3)):
+        rc, log, tags, refs = run_pointers_b_step(root, copy, meanwhile={f"{LP_REGISTRY}/memex-portal-ai:abc1234": "staging-bad0000-1"},
+                                                  at="after abc1234", MW_MIRROR_FLOATING=floating)
+        case(f"mirror, MW_MIRROR_FLOATING={floating!r}: a target that names another image exits {expected}",
+             rc == expected and ("did NOT land the same manifest" in log) == (expected == 1), f"rc={rc} log={log}")
+    blind = body.replace('if [ "$written" = "$holder_staging" ] && settled "$written"; then', 'if [ -n "$written" ]; then', 1)
+    rc, log, tags, refs = run_pointers_b_step(root, blind, meanwhile=whole_new, at=f"before {first}")
+    stale = tags.get(f"{LP_ACR}/memex-migration:main")   # the one repository written between a look and the next
+    case("MUTATION CONTROL — without the look after the write, the older build stays on a floating tag",
+         blind != body and rc == 0 and stale == PB_OWN["staging"], f"mutation applied={blind != body} rc={rc} stale={stale}")
+    # `latest` on the tester ALONE: this set is not armed. Read from what the step WROTE, because its tag
+    # names are built from variables and `promote_latest_problems` reads literals.
+    def latest_on(step):
+        rc, log, tags, refs = run_pointers_b_step(root, step)
+        return rc, {r.rsplit("/", 1)[1] for r in tags if r.endswith(":latest")}
+    rc, on = latest_on(body)
+    case("phase B, executed: `latest` lands on the tester and on no other repository", rc == 0 and on == {"mw-plugin-test:latest"}, f"rc={rc} on={on}")
+    leaky = body.replace('if [ "$1" != mw-plugin-test ]; then', 'if false; then', 1)
+    rc, on = latest_on(leaky)
+    case("MUTATION CONTROL — a phase B that treats every repository like the tester puts `latest` on the portal, and is caught",
+         leaky != body and "memex-portal-ai:latest" in on, f"mutation applied={leaky != body} rc={rc} on={on}")
 
 
 # ── the control lane: one writer for the line's label (#10485) ─────────────────────────────────────
@@ -2416,15 +2473,47 @@ def run_control_label_cases(root, case) -> None:
 # complete: nothing re-promoted it, and `arm`, which reads records, never offered it to an instance.
 # So every tag-writing step of the real job is run IN ORDER against a stub registry that remembers its
 # tags, one write is made to fail, and the real probe reads what is left.
-PROMOTE_DOCKER = r"""#!/usr/bin/env bash
-# `imagetools create --tag T… SRC`: writes every tag onto SRC's build, or nothing when $DIES_AT matches.
-[ "$1 $2 $3" = "buildx imagetools create" ] || { echo "stub docker: unexpected call $*" >&2; exit 97; }
-if [ -n "${DIES_AT:-}" ] && [[ "$*" =~ $DIES_AT ]]; then echo "ERROR: connect: connection refused" >&2; exit 1; fi
-src="${!#}"; build="${src##*:}"
-while [ $# -gt 0 ]; do
-  if [ "$1" = "--tag" ]; then printf '%s %s\n' "$2" "$build" >> "$REGISTRY_TAGS"; shift; fi
-  shift
-done
+PROMOTE_DOCKER = r"""#!/usr/bin/env python3
+# A registry in one file, `<ref> <build>` per line, the last line of a ref wins. A build is named by its
+# staging tag, which resolves in every repository. `imagetools create --tag T… SRC` writes every tag onto
+# SRC's build, or nothing when $DIES_AT matches; `inspect` answers a build's digest. $MEANWHILE is what
+# ANOTHER run writes before/after the first write here that matches $MEANWHILE_AT.
+import json, os, re, sys
+argv, env = sys.argv[1:], os.environ
+tags = dict(line.split() for line in open(env["REGISTRY_TAGS"], encoding="utf-8"))
+def build(ref):
+    if "@" in ref:       # by digest: only where a tag of that repository names the build; a staging tag is in ACR and cr
+        repo, digest = ref.split("@sha256:")
+        return digest if not repo.startswith("ghcr.io/") or any(r.rsplit(":", 1)[0] == repo and b == digest for r, b in tags.items()) else None
+    tag = ref.rsplit(":", 1)[1]
+    return tag if tag.startswith("staging-") and tag != env.get("MISSING") else tags.get(ref)
+def put(lines):
+    with open(env["REGISTRY_TAGS"], "a", encoding="utf-8") as out:
+        out.writelines(lines)
+if argv[:3] == ["buildx", "imagetools", "inspect"] and "--format" in argv:
+    if not build(argv[3]):
+        sys.exit(f"ERROR: {argv[3]}: not found")
+    print(json.dumps("sha256:" + build(argv[3])))
+elif argv[:3] == ["buildx", "imagetools", "create"]:
+    refs = [argv[i + 1] for i, a in enumerate(argv) if a == "--tag"]
+    call = " ".join([*refs, argv[-1]])
+    if env.get("DIES_AT") and re.search(env["DIES_AT"], " ".join(argv)):
+        sys.exit("ERROR: connect: connection refused")
+    other = env.get("MEANWHILE") and re.search(env["MEANWHILE_AT"], call)
+    if other:
+        other = open(env["MEANWHILE"], encoding="utf-8").readlines()
+        if not env.get("MEANWHILE_ALWAYS"):
+            open(env["MEANWHILE"], "w").close()
+    if other and env["MEANWHILE_WHEN"] == "before":
+        put(other)
+    put([f"{r} {build(argv[-1])}\n" for r in refs])
+    if other and env["MEANWHILE_WHEN"] == "after":
+        put(other)
+    if env.get("WRITTEN"):
+        with open(env["WRITTEN"], "a", encoding="utf-8") as out:
+            out.writelines(f"{r}\n" for r in refs)
+else:
+    sys.exit(f"stub docker: unexpected call {argv}")
 """
 PROMOTE_MIRROR = r"""#!/usr/bin/env bash
 if [ -n "${MIRROR_DIES_AT:-}" ] && [[ "$*" =~ $MIRROR_DIES_AT ]]; then echo "ERROR: 502" >&2; exit 1; fi
@@ -2434,6 +2523,8 @@ for t in "$@"; do printf '%s %s\n' "$t" "${src##*:}" >> "$REGISTRY_TAGS"; done
 PROMOTE_AZ = r"""#!/usr/bin/env python3
 import json, os, sys
 argv = sys.argv[1:]
+if os.environ.get("AZ_FAIL"):
+    sys.exit("ERROR: Please run 'az login' to setup account.")
 tags = {}
 for line in open(os.environ["REGISTRY_TAGS"], encoding="utf-8"):
     ref, build = line.split()
@@ -2441,7 +2532,12 @@ for line in open(os.environ["REGISTRY_TAGS"], encoding="utf-8"):
 host = "meshweaver.azurecr.io/"
 if argv[:3] == ["acr", "repository", "show-tags"]:
     repo = argv[argv.index("--repository") + 1]
-    print("\n".join(r.split(":", 1)[1] for r in tags if r.startswith(f"{host}{repo}:")))
+    found = {r.split(":", 1)[1]: b for r, b in tags.items() if r.startswith(f"{host}{repo}:")}
+    if "--detail" in argv:       # one row per TAG, with the digest it is on; a build carries its staging tag
+        found = {**{b: b for b in found.values()}, **found}
+        print(json.dumps([{"name": t, "digest": f"sha256:{b}"} for t, b in found.items()]))
+    else:
+        print("\n".join(found))
 elif argv[:3] == ["acr", "manifest", "show"]:
     if host + argv[argv.index("--name") + 1] not in tags:
         sys.exit("ERROR: MANIFEST_UNKNOWN")
@@ -2472,6 +2568,49 @@ def promote_steps(root: Path) -> list[tuple[str, str]]:
     return found
 
 
+def run_dead_newer_run_cases(root, case) -> None:
+    """#10494: the newer run dies after its promotion record, before the commit's tags. The older run then puts
+    the floating tags on that set. What must hold: the probe calls it incomplete, so the gate builds again,
+    and the next set takes the tags. (The dead run's own red `promote` files the CD alert.)"""
+    import yaml
+    body, steps = pointers_b_step(root), promote_steps(root)
+    dead = {**pb_promoted(PB_NEW), **pb_moved(PB_NEW)}
+    for repo in PROMOTE_SET:       # its phase A in the fleet registry; NO commit tag in ACR
+        dead[f"{LP_REGISTRY}/{repo}:{PB_NEW['sha']}"] = PB_NEW["staging"]
+    rc, log, tags, refs = run_pointers_b_step(root, body, meanwhile=dead, at=rf"after {LP_ACR}/memex-migration:main ")
+    case("the newer run died after its promotion record: the older run still never leaves its own build on a floating tag",
+         rc == 0 and pb_moved(PB_NEW).items() <= tags.items(), f"rc={rc} log={log}")
+    delivered_by = extract_step(root, DELIVERED_BY_STEP_ID)
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / ".github/scripts").mkdir(parents=True)
+        for name in ("check-image-set.sh", "az_read.py"):
+            (tmp / ".github/scripts" / name).write_text((root / ".github/scripts" / name).read_text())
+            (tmp / ".github/scripts" / name).chmod(0o755)
+        (tmp / "az").write_text(PROMOTE_AZ)
+        (tmp / "az").chmod(0o755)
+        for complete in (False, True):
+            finished = {f"{LP_ACR}/{repo}:{PB_NEW['sha']}": PB_NEW["staging"] for repo in PROMOTE_SET} if complete else {}
+            (tmp / "tags").write_text("".join(f"{r} {b}\n" for r, b in {**tags, **finished}.items()))
+            (tmp / "out").write_text("")
+            # The hardest gate state: HEAD changed no image input since the dead set.
+            p = subprocess.run(["bash", "-c", delivered_by], cwd=tmp, capture_output=True, text=True, env={
+                **os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "REGISTRY_TAGS": str(tmp / "tags"), "GITHUB_OUTPUT": str(tmp / "out"),
+                "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "SHORT": "0f44444", "COMPLETE": "false", "RELEVANT": "false",
+                "NEWEST_SHORT": PB_NEW["sha"]})
+            out = (tmp / "out").read_text()
+            case(f"… the gate reads that set as {'delivered once its commit tags exist (control)' if complete else 'NOT delivered, so the next push or hourly run builds again'}",
+                 p.returncode == 0 and f"delivered={str(complete).lower()}\n" in out, f"out={out} log={p.stdout + p.stderr}")
+    for what, heal in (("a rebuild of the same commit", {**PB_NEW, "version": "3.1.10402", "staging": "staging-0e33333-890"}),
+                       ("the next commit", {"version": "3.1.10402", "staging": "staging-0f44444-890", "sha": "0f44444"})):
+        rc, log, after, refs = run_pointers_b_step(root, body, run=heal, before=tags, order="01d1111 abc1234 0e33333 0f44444")
+        case(f"… and {what} takes every floating tag", rc == 0 and pb_moved(heal).items() <= after.items(), f"rc={rc} log={log}")
+    names = [n for n, _ in steps]
+    alert = yaml.safe_load((root / WORKFLOW).read_text(encoding="utf-8"))["jobs"]["alert-on-failure"]
+    case("… the record is uploaded before the commit's tags, and a red `promote` files the CD alert",
+         names.index(PROMOTE_RECORD) < len(names) - 1 and "promote" in alert["needs"] and "'failure'" in alert["if"], f"{names} {alert['needs']}")
+
+
 def run_promote(root: Path, steps: list[tuple[str, str]], dies_at: str = "", mirror_dies_at: str = "",
                 dies_at_record: bool = False, before: dict[str, str] | None = None) -> tuple[bool, bool, dict[str, str], str]:
     """(job finished, the reconcile probe calls the set complete, tags left behind, log)."""
@@ -2479,9 +2618,8 @@ def run_promote(root: Path, steps: list[tuple[str, str]], dies_at: str = "", mir
         tmp = Path(td)
         scripts = tmp / "tree" / ".github" / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("platform-version.py", "cd-line.py", "check-image-set.sh", "az_read.py"):
+        for name in ("platform-version.py", "cd-superseded.py", "ghrest.py", "check-image-set.sh", "az_read.py"):
             (scripts / name).write_text((root / ".github/scripts" / name).read_text())
-        (scripts.parent / "delivery-lines.json").write_text((root / ".github/delivery-lines.json").read_text())
         (tmp / "bin").mkdir()
         for path, text in ((scripts / "mirror-image-to-registry.sh", PROMOTE_MIRROR), (tmp / "bin/docker", PROMOTE_DOCKER),
                            (tmp / "bin/az", PROMOTE_AZ), (tmp / "bin/gh", PB_GH_STUB)):
@@ -2494,7 +2632,8 @@ def run_promote(root: Path, steps: list[tuple[str, str]], dies_at: str = "", mir
                "GITHUB_REPOSITORY": "Systemorph/MeshWeaver", "GH_TOKEN": "", "DIES_AT": dies_at,
                "MIRROR_DIES_AT": mirror_dies_at, "V_MIGRATION": LP_VERSION, "V_PLUGIN": LP_VERSION,
                "V_CORE_TESTS": LP_VERSION, "V_PORTAL": LP_VERSION, "STAGING": PB_STAGING, "SHA": "abc1234",
-               "PLUGINS_SHORT": "def5678", "LINE": "main", "LABEL": "main", "MOVES_LATEST": "true"}
+               "PLUGINS_SHORT": "def5678", "LINE": "main", "LABEL": "main", "MOVES_LATEST": "true",
+               "TARGET": "abc1234" + "0" * 33, "MAJOR": "3"}
         finished, log = True, ""
         for name, body in steps:
             if name == PROMOTE_RECORD:
@@ -2656,8 +2795,8 @@ def run_line_pointer_cases(root, case) -> None:
     problems = promote_latest_problems(text)
     case("`promote` writes `latest` on the tester only — never on a set that is not armed", not problems, "; ".join(problems))
     leaked = text.replace(
-        '            docker buildx imagetools create --tag "${{ env.ACR }}/$repo:$LABEL" "${{ env.ACR }}/$repo:$STAGING"\n',
-        '            docker buildx imagetools create --tag "${{ env.ACR }}/$repo:$LABEL" --tag "${{ env.ACR }}/$repo:latest" "${{ env.ACR }}/$repo:$STAGING"\n', 1)
+        """printf '%s\\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.REGISTRY }}/$1:$LABEL"\n""",
+        """printf '%s\\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.ACR }}/$1:latest" "${{ env.REGISTRY }}/$1:$LABEL"\n""", 1)
     case("control: the guard catches phase B moving the portal's `latest` on a promoted, unarmed set",
          leaked != text and bool(promote_latest_problems(leaked)), "the mutation could not apply, or passed")
 
@@ -3836,6 +3975,7 @@ printf %s "$http"; exit "$rc"
     print()
     print("── job `promote`, every tag-writing step in order: a torn promotion is never complete (#10186) ──")
     run_torn_promote_cases(root, case)
+    run_dead_newer_run_cases(root, case)
 
     print()
     print(f"── step `{LINE_POINTERS_STEP_ID}` (arm, Phase D: line pointers + `latest`) ──")

@@ -20,9 +20,6 @@ COMMANDS
                                is no default line.
   lines                        every declared line, one per line.
   reconcile-targets            the lines the default branch's hourly tick must dispatch, one per line.
-  line-max-ordinal FOREIGN     reads tags on stdin; prints the highest set ordinal among them that is
-                               NOT one of the run numbers in the file FOREIGN (one per line: the CD
-                               runs of OTHER lines). Empty when there is none.
   platform-major PROPS         the platform MAJOR a line's commit declares: `<PlatformVersion>` in the
                                given Directory.Build.props. Absent or ambiguous is exit 1 — a line's
                                set selection is never handed a guessed major.
@@ -36,7 +33,6 @@ Exit codes: 0 answered · 1 refused / guard red · 2 usage or an unreadable decl
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import re
@@ -305,23 +301,6 @@ def platform_major(props_text: str) -> int:
 
 
 # ─────────────────────────────── never-backwards, per line ───────────────────────────────
-
-def _platform_version():
-    spec = importlib.util.spec_from_file_location("mw_platform_version_cdline", HERE / "platform-version.py")
-    if spec is None or spec.loader is None:
-        raise DeclarationError("cannot load platform-version.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def line_max_ordinal(tags: list[str], foreign: set[int]) -> int | None:
-    """The newest set ordinal among `tags` that another line's CD run did NOT mint. Every line's sets
-    share one run counter (one workflow), so the line's own never-backwards check must not let a
-    NEWER set of another line hold its pointer back forever."""
-    pv = _platform_version()
-    return pv.max_ordinal([t for t in tags if (n := pv.ordinal(t)) is not None and n not in foreign])
-
 
 # ─────────────────────────────── the guard ───────────────────────────────
 
@@ -690,14 +669,6 @@ def self_test() -> int:
     expect("platform-major: two different majors → REFUSED",
            bool(refused(platform_major, "<PlatformVersion>3.1.0</PlatformVersion><PlatformVersion>4.0.0</PlatformVersion>")))
 
-    # Never-backwards, per line.
-    tags = ["3.1.100", "3.1.105", "3.1.103", "main", "main3", "3-latest", "abc1234"]
-    expect("with no foreign run the line's max is the max of every set (main's behaviour today)",
-           line_max_ordinal(tags, set()) == 105)
-    expect("another line's newer set does not hold this line's pointer back",
-           line_max_ordinal(tags, {105}) == 103)
-    expect("only foreign sets → none", line_max_ordinal(["3.1.105", "main"], {105}) is None)
-
     # The guard, on the real files and on planted breaks.
     root = HERE.parent.parent
     try:
@@ -823,12 +794,6 @@ def main(argv: list[str], env=None, declaration: Path = DEFAULT_FILE) -> int:
             return 0
         if args == ["reconcile-targets"]:
             print("\n".join(reconcile_targets(load(declaration))))
-            return 0
-        if len(args) == 2 and args[0] == "line-max-ordinal":
-            foreign = {int(x) for x in Path(args[1]).read_text(encoding="utf-8").split() if x.isdigit()}
-            n = line_max_ordinal(sys.stdin.read().split(), foreign)
-            if n is not None:
-                print(n)
             return 0
         if len(args) == 2 and args[0] == "platform-major":
             try:

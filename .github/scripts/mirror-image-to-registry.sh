@@ -28,6 +28,11 @@
 # permission) and a digest that DIFFERS are never repeated. The admission is held
 # throughout, and no copy attempt starts later than MW_MIRROR_RETRY_WINDOW_SECONDS (1800) after the
 # first, half of the hour control keeps it (the digest reads after it add about a minute at most).
+#
+# `MW_MIRROR_FLOATING=true`, for a caller whose targets are ALL floating tags that another CD run may
+# move at the same time (main-cd `promote`, phase B, MeshWeaver#10494): a target that reads back as
+# another image exits 3 instead of 1, and the CALLER must then decide whose image belongs there. Every
+# other failure stays 1, and without the variable a different image is 1 as well.
 set -euo pipefail
 
 SRC="${1:-}"
@@ -175,14 +180,19 @@ else
 fi
 
 failed=0
+moved=0
 for target in "$@"; do
   got=$(digest_of "$target") || got=""
   if [ "$got" = "$src_digest" ]; then
     echo "verified: $target = $src_digest (identical to the source)"
+  elif [ "${MW_MIRROR_FLOATING:-}" = true ] && [[ "$got" == sha256:* ]]; then
+    echo "moved meanwhile: $target = $got, no longer $src_digest"
+    moved=$((moved + 1))
   else
     echo "::error::mirror-image-to-registry: $target resolves to '${got:-<unreadable>}' but the source $SRC is $src_digest — the mirror did NOT land the same manifest. A digest-pinned consumer would resolve a different object on this registry than on the source; refusing to report this image as published there."
     failed=$((failed + 1))
   fi
 done
 [ "$failed" -eq 0 ] || exit 1
+[ "$moved" -eq 0 ] || exit 3
 echo "mirrored $SRC → $# target(s), digest $src_digest verified on every one"
