@@ -102,15 +102,16 @@ public class AReadThatGaveUpIsOpenedAgainTest : HubTestBase
     [InlineData(NestedStream, NestedStream + "/" + Inner)]
     public async Task TheAreaIsRenderedAgain_FromAFreshRead(string area, string slot)
     {
+        var ct = TestContext.Current.CancellationToken;
         var controls = Open(area).GetControlStream(slot).Replay();
         using var connection = controls.Connect();
 
         // The frame between the two is any other Markdown: what counts is that the content follows it.
         await controls.SkipWhile(c => c is not MarkdownControl || Shows(c, "content"))
             .Should().Within(10.Seconds()).Match(c => Shows(c, "content"),
-                "the read gave up on a temporary condition, so the area must open it again without a reload");
+                "the read gave up on a temporary condition, so the area must open it again without a reload", ct);
         await controls.Should().Within(10.Seconds()).Match(c => AreaFrameClassifier.IsTransientFrame(c as UiControl),
-            "until the read was open again the area said that it was reconnecting");
+            "until the read was open again the area said that it was reconnecting", ct);
 
         var viewers = opens.Where(o => o.Area == area).Select(o => o.Viewer).ToArray();
         Output.WriteLine($"opened as: {string.Join(", ", viewers.Select(v => v ?? "(none)"))}");
