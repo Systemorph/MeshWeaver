@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Threading.Tasks;
@@ -186,32 +187,69 @@ public class AccountLockoutTest(ITestOutputHelper output) : MonolithMeshTestBase
         await Settle(Leaver, Leaver, CanEdit, "unlocked again");
     }
 
+    /// <summary>What a subscriber of a live listing holds once <paramref name="change"/> has arrived: an
+    /// <c>Initial</c> or <c>Reset</c> replaces the listing, every other change amends it.</summary>
+    private static ImmutableHashSet<string> Held(ImmutableHashSet<string> held, QueryResultChange<MeshNode> change)
+    {
+        var paths = change.Items.Select(n => n.Path).OfType<string>();
+        return change.ChangeType switch
+        {
+            QueryChangeType.Initial or QueryChangeType.Reset => paths.ToImmutableHashSet(StringComparer.Ordinal),
+            QueryChangeType.Added or QueryChangeType.Updated => held.Union(paths),
+            QueryChangeType.Removed => held.Except(paths),
+            _ => held,
+        };
+    }
+
+    /// <summary>The frame the boundary answers a lock with: an empty <c>Reset</c> read from no partition.</summary>
+    private static bool IsClearedByLock(QueryResultChange<MeshNode> change)
+        => change is { ChangeType: QueryChangeType.Reset, Items.Count: 0, Partitions.Count: 0 };
+
     /// <summary>
     /// A LIVE query opened before the lock stops delivering at the lock: the provider is released and
-    /// a Reset read from no partition clears what the subscriber held; an unlock serves rows again.
+    /// a Reset read from no partition clears what the subscriber held, and nothing follows it while the
+    /// lock is in force; an unlock re-opens the provider and the rows come back on the SAME subscription.
+    ///
+    /// <para>What is promised after an unlock is the LISTING, not the frame it arrives in. The boundary
+    /// and the permission fold learn of the unlock through two separate live reads of the register. When
+    /// the boundary is first, the re-opened provider's <c>Initial</c> is decided while the fold still says
+    /// "locked", so it is empty, and the rows follow as <c>Added</c> once the fold has the unlock
+    /// (Doc/Architecture/AccountLockout). Which read is first depends on what the mesh did before, so the
+    /// test folds the frames the way a subscriber does (#10464).</para>
     /// </summary>
     [Fact]
     public async Task ALiveQueryOpenedBeforeTheLock_IsClearedByIt_AndResumesAfterAnUnlock()
     {
+        const string note = $"{SharedSpace}/Note";
         var ct = TestContext.Current.CancellationToken;
         var mesh = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
         var changes = new System.Reactive.Subjects.ReplaySubject<QueryResultChange<MeshNode>>();
         using var live = mesh.Query<MeshNode>(
                 MeshQueryRequest.FromQuery($"path:{SharedSpace} scope:children") with { UserId = Leaver })
             .Subscribe(changes);
-        await changes.Should().Within(Budget).Match(c => c.Items.Count > 0,
+        await changes.Scan(ImmutableHashSet<string>.Empty, Held).Should().Within(Budget).Match(
+            held => held.Contains(note),
             "control: the live listing serves rows before the lock", cancellationToken: ct);
 
         (await Outcome(AccountLocks.Lock(Mesh, Identity(PlatformAdmin), Leaver, "left"), "the lock must answer"))
             .Should().BeNull();
-        await changes.Should().Within(Budget).Match(
-            c => c.ChangeType == QueryChangeType.Reset && c.Items.Count == 0 && c.Partitions is { Count: 0 },
+        await changes.Should().Within(Budget).Match(IsClearedByLock,
             "the lock clears the live listing from no partition", cancellationToken: ct);
+
+        // Only frames AFTER the clearing one: the subject replays, and the rows served before the lock
+        // must never be able to pass for rows served after the unlock.
+        var sinceTheLock = changes.SkipWhile(c => !IsClearedByLock(c)).Skip(1);
+        var whileLocked = new List<QueryResultChange<MeshNode>>();
+        using (sinceTheLock.Subscribe(whileLocked.Add))
+            whileLocked.Should().BeEmpty("a locked person's open listing receives nothing");
 
         (await Outcome(AccountLocks.Unlock(Mesh, Identity(PlatformAdmin), Leaver), "the unlock must answer"))
             .Should().BeNull();
-        await changes.Skip(1).Should().Within(Budget).Match(
-            c => c.ChangeType == QueryChangeType.Initial && c.Items.Count > 0,
+        (await sinceTheLock.Take(1).Should().Within(Budget).Emit(
+                "an unlock re-opens the provider", cancellationToken: ct))
+            .ChangeType.Should().Be(QueryChangeType.Initial, "the provider's read starts over after an unlock");
+        await sinceTheLock.Scan(ImmutableHashSet<string>.Empty, Held).Should().Within(Budget).Match(
+            held => held.Contains(note),
             "an unlock serves the listing again", cancellationToken: ct);
     }
 
