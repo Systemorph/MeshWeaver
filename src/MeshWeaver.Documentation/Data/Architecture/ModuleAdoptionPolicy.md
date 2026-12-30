@@ -163,6 +163,13 @@ running version, the version that keeps running, and what unblocks it.
   past the once-a-day limit, until the roll ended. The ticket and the log name the platform of the
   process that wrote them. A note in the old wording counts as the same hold and takes the new wording
   with its next ticket. Pinned by `TwoPlatformsAgreeOnTheFloorHoldTest`.
+- 🚨 **The process on the newer platform decides** (MeshWeaver#10317). Once the roll reaches the floor, the
+  newer process ends the floor hold and either installs, reminds, or holds for the sync source. The older
+  process still finds the floor unmet; it used to write its hold back over that decision and send a second
+  ticket. The newer process now states `floorMet` ("{version} needs platform ≥ {floor}") and `floorMetAt` on
+  the record in the same write that ends the hold, and a process for which that very floor is unmet records
+  nothing and sends nothing. The statement counts for 24 hours, so an instance that went back to the older
+  platform states its hold again in the end, and another version or a raised floor is held at once.
 - **No route is a finding.** On an instance with no control inbox, or no dispatch registered, the
   record says `heldUpdateDispatch: "NOT dispatched: …"`, naming what is missing, and the log says
   it at Warning. Nothing crashes.
@@ -491,7 +498,7 @@ All four steps are implemented: 1 is [#3661](https://github.com/Systemorph/MeshW
 
 - The **content bake identity rule**: a NodeType assembly adopts only for the identity it was baked against. Wrong bytes are worse than no bytes. 🚨 The per-type DEPENDENCY RECORD beneath it changed on 2026-09-10 and this rule did not: a module entry is now a FLOOR over the module's version rather than its MVID, so a module REBUILD stops declining a bundle while a genuinely older module still does — [The Dependency Record Floor](../DependencyRecordFloor). That is the same instinct as R2 one layer down (a different build is not evidence of incompatibility), and it relaxes nothing about the framework identity, the toolchain entry or the content key.
 - The **seal**: a publication is real when `_complete` is written last and every listed file exists; a torn publication is refused whole (#3461, #3401).
-- **Never roll back unattended**: an older served version is never adopted over a newer landed one (`SkipOlder`) — and on a registry, an older *published* version never displaces a newer landed head (#3996, the registry-shelf section above).
+- **Never roll back unattended**: an older served version is never adopted over a newer landed one (`SkipOlder`) — and on a registry, an older *published* version never displaces a newer landed head (#3996, the registry-shelf section above). The package's CONTENT follows the same rule ([Plugin Update on Green Build](/Doc/Architecture/PluginUpdateOnGreenBuild), #10317).
 - **Never swap a module in a running process**: a new generation loads at the next restart; the policy makes that restart happen (step 3), it does not make the swap live.
 - **Sources follow the seal** (Plugins#1430, core #3600): a module-bearing repository's sources advance only to the commit sealed for the instance's own identity.
 - **A bundle's floor is the platform set its bytes were compiled against.** `content.minMeshVersion` in a package's `index.json` names the set an earlier run verified. The module lane checks that the platform image it compiles on satisfies it, then writes the image's own version into the bundle's manifest. A bundle built on a newer set used to carry the older declared floor, so an instance between the two could take a build whose calls bind to members it does not have. Only the load-time link check stood in the way, and it reads the entry assembly. A build without a platform image keeps the declared floor.
