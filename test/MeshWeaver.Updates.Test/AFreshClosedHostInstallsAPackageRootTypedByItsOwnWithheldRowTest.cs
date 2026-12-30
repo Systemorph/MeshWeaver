@@ -58,12 +58,16 @@ public class AFreshClosedHostInstallsAPackageRootTypedByItsOwnWithheldRowTest(IT
             ["content"] = content,
         });
 
+    /// <summary>Content every host can read: the cases are about the node's type, not about its content.</summary>
+    private static Dictionary<string, object> Content(string text) => new()
+    {
+        ["$type"] = "MarkdownContent",
+        ["content"] = text,
+    };
+
     /// <summary>The package root: typed by <c>{package}/Catalog</c>, the NodeType row the package ships.</summary>
     private PackageFile SelfTypedRoot() => new($"{package}/index.json",
-        NodeJson(package, "", $"{package}/Catalog", new Dictionary<string, object>
-        {
-            ["note"] = "a root typed by the package's own NodeType",
-        }));
+        NodeJson(package, "", $"{package}/Catalog", Content("a root typed by the package's own NodeType")));
 
     /// <summary>The package's own NodeType row — the one a closed type set withholds.</summary>
     private PackageFile CatalogTypeRow() => new($"{package}/Catalog.json",
@@ -75,7 +79,7 @@ public class AFreshClosedHostInstallsAPackageRootTypedByItsOwnWithheldRowTest(IT
 
     /// <summary>An ordinary node of the package, typed by <paramref name="nodeType"/>.</summary>
     private PackageFile Instance(string id, string nodeType) => new($"{package}/{id}.json",
-        NodeJson(id, package, nodeType, new Dictionary<string, object> { ["note"] = id }));
+        NodeJson(id, package, nodeType, Content(id)));
 
     private IObservable<(Exception? Failure, InstallResult? Installed)> Install(params PackageFile[] files) =>
         PackageInstaller.Install(Mesh, Manifest, files, "fresh")
@@ -128,7 +132,7 @@ public class AFreshClosedHostInstallsAPackageRootTypedByItsOwnWithheldRowTest(IT
             ? new[]
             {
                 new PackageFile($"{package}/index.json", NodeJson(package, "", foreignType,
-                    new Dictionary<string, object> { ["note"] = "typed by a type this package does not ship" })),
+                    Content("typed by a type this package does not ship"))),
                 CatalogTypeRow(),
             }
             : [SelfTypedRoot(), CatalogTypeRow(), Instance("Stray", foreignType)];
