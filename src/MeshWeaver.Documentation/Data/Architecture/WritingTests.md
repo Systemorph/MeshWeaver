@@ -1087,6 +1087,10 @@ process-wide cache that is flushed when a collectible load context unloads. The 
 the whole table, 393,288 bytes at its full size. A test that normally reads 24,832 bytes read exactly
 24,832 + 393,288 in one CI run and 24,832 + 2 × 393,288 in another.
 
+The counter itself is also off by up to one 8 KB allocation block when a collection falls into the window
+while other threads allocate. A call that allocates 24 bytes read 8,200 bytes in CI (#10486), and 87 times
+in 4,000 with three allocating threads beside it.
+
 Take the lowest of several runs on one thread, and prepare the input outside the measured window. What
 the code under test allocates, it allocates in every run, so a real regression still shows. Never raise
 the limit to absorb a one-off. Example: `LowestAllocation` in `DegradedContentLogsShapeNotValuesTest`.
