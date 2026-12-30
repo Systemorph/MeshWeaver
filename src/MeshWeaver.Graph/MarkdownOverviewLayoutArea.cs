@@ -145,6 +145,15 @@ public static class MarkdownOverviewLayoutArea
                     ?? Observable.Return<NodeNavigation?>(null))
                 .Select(supplied => Menu(supplied, own, true));
         return (SuppliedNavigation(host, asked) ?? Observable.Return<NodeNavigation?>(null))
+            .Select(supplied => supplied is { Entries.Count: > 0 } ? supplied : null)
+            // A provider that stays silent counts as declining; its late answer still lands.
+            .DegradeIfNoFirstEmission(null,
+                failure => host.Hub.ServiceProvider.GetService<ILoggerFactory>()
+                    ?.CreateLogger("MeshWeaver.Graph.NodeNavigation")
+                    .LogWarning("No index for {Path} yet — showing the default one. {Reason}", asked, failure.Message),
+                host.Hub, own, $"the index of {asked}")
+            // Declining again is no news: the default index keeps its one subscription.
+            .DistinctUntilChanged()
             .Select(supplied => supplied is { Entries.Count: > 0 }
                 ? Observable.Return<NodeNavigation?>(supplied)
                 : DefaultNodeNavigation.Observe(host, asked))

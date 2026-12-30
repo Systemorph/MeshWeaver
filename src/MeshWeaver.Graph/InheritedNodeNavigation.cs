@@ -120,7 +120,9 @@ internal static class InheritedNodeNavigation
         var options = host.Hub.JsonSerializerOptions;
         if (services.FindStaticNode(nodeType) is { } registered)
             return Observable.Return(registered.ContentAs<NodeTypeDefinition>(options)?.SuppliesIndex == true);
-        if (services.GetService<IMeshService>() is not { } mesh || nodeType.Any(c => char.IsWhiteSpace(c) || c is '|' or '*' or '"'))
+        // Only the characters of a node path reach the query text, so a type name is always one path term.
+        if (services.GetService<IMeshService>() is not { } mesh
+            || !nodeType.All(c => char.IsLetterOrDigit(c) || c is '/' or '_' or '-' or '.'))
             return Observable.Return(false);
         var request = MeshQueryRequest.FromQuery($"path:{nodeType} nodeType:{MeshNode.NodeTypePath}")
             with { UserId = WellKnownUsers.System };
