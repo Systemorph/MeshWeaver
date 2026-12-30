@@ -3707,7 +3707,11 @@ jobs:
           fi
           floating() { # <repo> — every floating tag this phase moves on it, one per line
             local t
-            if [ "$1" != mw-plugin-test ]; then printf '%s\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.REGISTRY }}/$1:$LABEL"; return; fi
+            if [ "$1" != mw-plugin-test ]; then
+              # On its own line: the guard against a portal `latest` skips every line naming the tester.
+              printf '%s\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.REGISTRY }}/$1:$LABEL"
+              return
+            fi
             for t in "${tester[@]}"; do printf '%s\n' "${{ env.ACR }}/$1:$t" "${{ env.REGISTRY }}/$1:$t" "ghcr.io/$NS/$1:$t"; done
           }
           write_floating() { # <staging tag of the set> — moves every floating tag onto that set's images

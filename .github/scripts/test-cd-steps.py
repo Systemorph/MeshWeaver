@@ -2795,8 +2795,8 @@ def run_line_pointer_cases(root, case) -> None:
     problems = promote_latest_problems(text)
     case("`promote` writes `latest` on the tester only — never on a set that is not armed", not problems, "; ".join(problems))
     leaked = text.replace(
-        """printf '%s\\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.REGISTRY }}/$1:$LABEL"; return""",
-        """printf '%s\\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.ACR }}/$1:latest" "${{ env.REGISTRY }}/$1:$LABEL"; return""", 1)
+        """printf '%s\\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.REGISTRY }}/$1:$LABEL"\n""",
+        """printf '%s\\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.ACR }}/$1:latest" "${{ env.REGISTRY }}/$1:$LABEL"\n""", 1)
     case("control: the guard catches phase B moving the portal's `latest` on a promoted, unarmed set",
          leaked != text and bool(promote_latest_problems(leaked)), "the mutation could not apply, or passed")
 
