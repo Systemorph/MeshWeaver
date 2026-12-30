@@ -137,7 +137,8 @@ public static class Template
     /// with the area and data id and the bound control is replaced by the standard localized error
     /// frame (<see cref="LayoutAreaHost.FeedData{T}"/>): in the store being built when the stream
     /// faults during Subscribe, through the stream when it faults later. The area recovers by being
-    /// rendered again, which re-subscribes the feed.</para>
+    /// rendered again, which re-subscribes the feed. A read that gave up on an unreachable owner is
+    /// opened again by the host itself, and the control comes back with its data (#10504).</para>
     /// </summary>
     private static EntityStoreAndUpdates BindFeed<T>(
         LayoutAreaHost host, RenderingContext context, EntityStore store,

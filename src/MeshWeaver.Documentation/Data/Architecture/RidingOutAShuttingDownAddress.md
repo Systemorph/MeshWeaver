@@ -639,9 +639,19 @@ somebody reloaded it.
 Now `LayoutAreaHost` shows the reconnecting frame (`hub-recycling`) and opens the read again, at most
 once per 30 s for each area, for as long as the area is open. Up to 20 % is added to each wait at random,
 so that the areas of one outage do not all read again in the same second. The new read runs as the viewer of the area.
-Only `SyncStreamOwnerRefusedException` does this; every other fault ends the render as before. A data feed
-(`SubscribeToDataStream`) that faults is still not opened again. Pinned by
+Only `SyncStreamOwnerRefusedException` does this; every other fault ends the render as before. Pinned by
 `AReadThatGaveUpIsOpenedAgainTest`.
+
+**Data feeds do the same (#10504).** A feed (`SubscribeToDataStream`, `Bind`, `BindMany`) is subscribed
+again by the same rules. What the page shows meanwhile:
+
+- An area that a feed has already given data keeps showing it.
+- An area with no data yet shows the reconnecting frame, and gets its control back with the first value.
+
+For this to work, a feed must read again when it is subscribed again. `GetMeshNodeStream` does. A stream
+object that has ended does not: it replays the same refusal, and after three replays the area shows the
+error. `BindMarkdown` and `BindGrid` have their own failure text and are not opened again. Pinned by
+`AFeedThatGaveUpIsOpenedAgainTest`.
 
 ## 🚨 …and work it accepted BEFORE the stop is refused too (#7470)
 
