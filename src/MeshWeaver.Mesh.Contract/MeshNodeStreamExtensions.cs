@@ -111,6 +111,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     // is documented to dominate, so that window is the caller's outer bound too.
     private static readonly TimeSpan UpdateResponseWaitBound = TimeSpan.FromSeconds(2);
 
+    /// <summary>The least a write that changes nothing waits for the earlier writes it relies on (#9206).</summary>
+    private static readonly TimeSpan ShortestWaitForEarlierWrites = TimeSpan.FromSeconds(5);
+
     // 🚨 Slack added to LateResponseWatchBound before the caller's write is failed for SILENCE.
     // Now sourced from LatePatchResponseRegistry rather than restated here: this grace is what puts
     // the caller's outer write bound at 31s, and a test that waits on a write must sit strictly
@@ -790,6 +793,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
         MeshNode node, JsonSerializerOptions jsonOptions)
         => JsonSerializer.SerializeToNode(node, jsonOptions) as System.Text.Json.Nodes.JsonObject
             ?? new System.Text.Json.Nodes.JsonObject();
+
+    /// <summary>What one attempt of a cross-hub write sent to the owner.</summary>
+    private sealed record SentPatch(string Patch, string? BaseValues, long BaseVersion, MeshNode Updated);
 
     internal MeshNodeStreamHandle(IWorkspace workspace, string? path = null,
         IMeshNodeStreamCache? cache = null, bool bypassCache = false)
@@ -1569,11 +1575,13 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// could land after a LATER write already published, replacing a newer base with an older one.</para>
     /// </param>
     /// <param name="allOrNothing">True for <c>UpdateAtomic</c>: a refused field refuses the whole patch.</param>
+    /// <param name="order">Where this write stands among the other writes of its queue (#9206).</param>
     internal IObservable<MeshNode> UpdateQueued(
         Func<MeshNode, MeshNode> update,
         MeshNode? pendingSelfWrite,
         Action<MeshNode?>? onLocalState = null,
-        bool allOrNothing = false)
+        bool allOrNothing = false,
+        QueuedWriteOrder? order = null)
     {
         // 🚨 AccessContext capture for the LAMBDA invocation. The user's
         // `update` lambda runs on whatever thread the underlying writer fires
@@ -1675,7 +1683,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                         // sync-stream path — see Overwrite below.
                         ? UpdateRemote(wrappedUpdate,
                             pendingSelfWrite: pendingSelfWrite, onLocalState: onLocalState,
-                            allOrNothing: allOrNothing)
+                            allOrNothing: allOrNothing, order: order)
                         : throw new InvalidOperationException(
                             $"Cross-hub MeshNode write to '{_path}' requires an IMeshNodeStreamCache "
                             + $"on hub '{_workspace.Hub.Address}', but none is registered. All non-own "
@@ -2301,10 +2309,15 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// <see cref="ReattemptBaseSource"/> for why the mirror cannot answer that question.
     /// </param>
     /// <param name="allOrNothing">Sent as <see cref="PatchDataRequest.AllOrNothing"/> on every attempt.</param>
+    /// <param name="order">Where this write stands among the other writes of its queue (#9206).</param>
+    /// <param name="sent">What the attempt before this one sent. Once a later write of the queue has
+    /// started, exactly that is repeated, tied to the version it was based on: running the update again
+    /// on state that holds the later write would put the earlier one on top of it.</param>
     private IObservable<MeshNode> UpdateRemote(
         Func<MeshNode, MeshNode> update, int attempt = 0, long refusedBaseVersion = 0,
         MeshNode? pendingSelfWrite = null, Action<MeshNode?>? onLocalState = null,
-        string? correlationId = null, bool ownerSaidNeverApplied = false, bool allOrNothing = false)
+        string? correlationId = null, bool ownerSaidNeverApplied = false, bool allOrNothing = false,
+        QueuedWriteOrder? order = null, SentPatch? sent = null)
         => Observable.Create<MeshNode>(observer =>
         {
             // Minted here on the FIRST attempt only; a re-enqueue passes the parent's through.
@@ -2359,6 +2372,72 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             // below is exactly what it was before. See Workspace.OnOwnerNodeChanged and RebaseSource.
             var announcedVersion = Workspace.AnnouncedVersionFor(remoteStream);
             var writeOutcomes = _workspace.Hub.ServiceProvider.GetService<PostCommitFlushRegistry>();
+
+            // #9206: "nothing to change" relies on the state it finds. While an earlier write of this node
+            // is still on its way to the store, that state may never be stored, so the answer waits for the
+            // earlier write's own — which always comes, whatever this queue does — and at most as long as
+            // any write waits for its verdict. An earlier write that failed makes this one decide again.
+            void CompleteUnchanged(MeshNode unchanged)
+            {
+                void Done()
+                {
+                    observer.OnNext(unchanged);
+                    observer.OnCompleted();
+                }
+
+                IObservable<bool>? RunningFlush() => writeOutcomes?.PendingClaim(_path);
+                if (order?.EarlierWrites is null && RunningFlush() is null)
+                {
+                    Done();
+                    return;
+                }
+                // Counted from the caller's request, so waiting in the queue does not lengthen it; a write
+                // that waited there for long still gets a moment.
+                var limit = LatePatchResponseRegistry.LateResponseWatchBound + VerdictBoundGrace;
+                var bound = order is null ? limit : limit - (DateTimeOffset.UtcNow - order.RequestedAt);
+                if (bound < ShortestWaitForEarlierWrites)
+                    bound = ShortestWaitForEarlierWrites;
+                composite.Add((order?.EarlierWrites ?? Observable.Return(true))
+                    .Take(1)
+                    .SelectMany(stored => stored ? RunningFlush() ?? Observable.Return(true) : Observable.Return(false))
+                    .Take(1)
+                    .Timeout(bound)
+                    .Subscribe(
+                        stored =>
+                        {
+                            if (stored)
+                                Done();
+                            else if (attempt < MaxOwnerDisposingReenqueues && order?.Overtaken() != true)
+                                using (accessServiceAtEntry is not null && capturedContextAtEntry is not null
+                                    ? accessServiceAtEntry.SwitchAccessContext(capturedContextAtEntry)
+                                    : null)
+                                    composite.Add(UpdateRemote(update, attempt + 1, correlationId: corr,
+                                        ownerSaidNeverApplied: true, allOrNothing: allOrNothing, order: order)
+                                        .Subscribe(observer));
+                            else
+                                observer.OnError(NotRepeated());
+                        },
+                        ex =>
+                        {
+                            if (ex is not TimeoutException)
+                            {
+                                observer.OnError(ex);
+                                return;
+                            }
+                            var message = $"The update of '{_path}' found nothing to change, but an earlier save it "
+                                + $"relies on was not confirmed within {bound.TotalSeconds:0}s. It is NOT confirmed as "
+                                + "stored — re-read the node.";
+                            reportTimeout(new TimeoutTerminal(TimeoutTerminalKinds.WriteVerdict, _path!, message));
+                            observer.OnError(new MeshNodeStreamException(new MeshNodeError(
+                                MeshNodeErrorCode.OwnerUnreachable, _path!, message)));
+                        }));
+            }
+
+            MeshNodeStreamException NotRepeated() => new(new MeshNodeError(
+                MeshNodeErrorCode.Conflict, _path!,
+                $"This update of '{_path}' did not go through at first, and a later save has started since. It was "
+                + "NOT repeated, so it cannot replace the later one — re-read the node and re-apply if the change "
+                + "is still required."));
 
             // Wait for the per-node hub's initial SubscribeResponse before
             // running the user lambda — the lambda needs a non-null current
@@ -2452,7 +2531,17 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                     {
                         try
                         {
-                            var updated = update(current);
+                            // #9206: read AFTER `current`. Not overtaken now means `current` cannot hold a
+                            // later write of this queue, so the owner's merge guard still protects one that
+                            // starts from here on.
+                            var overtaken = (attempt > 0 || order?.IsRepeat == true) && order?.Overtaken() == true;
+                            if (overtaken && sent is null)
+                            {
+                                observer.OnError(NotRepeated());
+                                return;
+                            }
+                            var repeated = overtaken ? sent : null;
+                            var updated = repeated?.Updated ?? update(current);
                             // 🚨 Gate ONE of two. The other is `patch.Count == 0` below. Both are
                             // spelled through the helpers PostsNothing composes, so the phantom
                             // guard above and this decision cannot drift apart again (#3477).
@@ -2462,7 +2551,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // below would then report "saved" for a write no store ever took, so
                             // neither is taken: the write is posted and the owner's store decides.
                             var lastWriteRefused = writeOutcomes?.WasRefused(_path) == true;
-                            if (!lastWriteRefused && IsRecordNoOp(current, updated))
+                            if (repeated is null && !lastWriteRefused && IsRecordNoOp(current, updated))
                             {
                                 // A lambda that returns the node unchanged is a legitimate
                                 // no-op (an identical upsert, a guard `return node`, a
@@ -2491,8 +2580,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 // result). Carrying it keeps the chain intact across a no-op instead
                                 // of dropping the successor back onto a mirror that may be behind.
                                 onLocalState?.Invoke(current);
-                                observer.OnNext(current);
-                                observer.OnCompleted();
+                                CompleteUnchanged(current);
                                 return;
                             }
 
@@ -2506,7 +2594,11 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // patch, and the owner minted a Version + persisted a history row
                             // for it on every save (the v1170-without-edits report). Only a REAL
                             // change earns the audit stamp and the send.
-                            var patch = ComputeMergePatchDiff(currentNode, updatedNode);
+                            var patch = repeated is not null
+                                && System.Text.Json.Nodes.JsonNode.Parse(repeated.Patch)
+                                    is System.Text.Json.Nodes.JsonObject sentPatch
+                                ? sentPatch
+                                : ComputeMergePatchDiff(currentNode, updatedNode);
 
                             // 🚨 Gate TWO of two, and the one #3633's phantom guard could not see:
                             // reached precisely when a "rebuilt-but-identical content slips past
@@ -2517,14 +2609,13 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // MeshNode.ContentEquals refuses outright. PostsNothing now covers both
                             // gates, so a re-attempt whose owner said the write never applied can no
                             // longer exit here against a phantom base (#3477).
-                            if (!lastWriteRefused && patch.Count == 0)
+                            if (repeated is null && !lastWriteRefused && patch.Count == 0)
                             {
                                 diagLogger?.LogDebug(
                                     "[UpdateRemote] NO-OP hub={Hub} target={Path} — diff empty after serialisation",
                                     _workspace.Hub.Address, _path);
                                 onLocalState?.Invoke(current);
-                                observer.OnNext(current);
-                                observer.OnCompleted();
+                                CompleteUnchanged(current);
                                 return;
                             }
 
@@ -2537,7 +2628,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // the outgoing patch, so a client can't forge a different author.
                             // This preserves the audit trail UpdateNodeRequest used to stamp
                             // from UpdatedBy now that writes go through stream.Update.
-                            updated = ApplyAuditStamp(current, updated, capturedContextAtEntry, out var stamped);
+                            var stamped = false;
+                            if (repeated is null)
+                                updated = ApplyAuditStamp(current, updated, capturedContextAtEntry, out stamped);
                             if (stamped)
                                 // 🚨 O(1) in the node — issue #1284. The stamp touches exactly two
                                 // TOP-LEVEL SCALARS, and the answer to "what did that change in the
@@ -2608,12 +2701,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // The request and options are built here; the post happens inside
                             // Observe(request, options, requestId) below, AFTER the late watch is
                             // armed and the subject is registered.
-                            var patchRequest = new PatchDataRequest(new MeshNodeReference(), new RawJson(patchJson))
+                            // What a repeat of this attempt sends again, should a later write overtake it.
+                            var sentNow = repeated ?? new SentPatch(patchJson,
+                                baseValues?.ToJsonString(jsonOpts), current.Version, updated);
+                            var patchRequest = new PatchDataRequest(new MeshNodeReference(), new RawJson(sentNow.Patch))
                             {
-                                BaseValues = baseValues is null
-                                    ? null
-                                    : new RawJson(baseValues.ToJsonString(jsonOpts)),
-                                AllOrNothing = allOrNothing
+                                BaseValues = sentNow.BaseValues is null ? null : new RawJson(sentNow.BaseValues),
+                                AllOrNothing = allOrNothing,
+                                RepeatOfVersion = repeated?.BaseVersion
                             };
                             Func<PostOptions, PostOptions> patchPostOptions = o =>
                             {
@@ -2876,7 +2971,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 if (lateErr.Code is MeshNodeErrorCode.OwnerDisposing
                                         or MeshNodeErrorCode.OwnerNotReady
                                         or MeshNodeErrorCode.Conflict
-                                    && attempt < MaxOwnerDisposingReenqueues)
+                                    && attempt < MaxOwnerDisposingReenqueues
+                                    // The refusal of an overtaken repeat is final (#9206).
+                                    && (repeated is null || lateErr.Code != MeshNodeErrorCode.Conflict))
                                 {
                                     // 🚨 Conflict alone carries a stale BASE — see RebaseSource.
                                     // OwnerDisposing / OwnerNotReady mean the patch never reached
@@ -2939,7 +3036,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                                     onLocalState: onLocalState is null
                                                         ? null
                                                         : _ => onLocalState(null),
-                                                    correlationId: corr, allOrNothing: allOrNothing,
+                                                    correlationId: corr, allOrNothing: allOrNothing, sent: sentNow, order: order,
                                                     // 🚨 #3477: OwnerDisposing / OwnerNotReady mean
                                                     // "no merge the owner kept", so a mirror base
                                                     // that already carries this write is a phantom
@@ -3006,7 +3103,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                     ChainTerminal(
                                         AfterTheRefusingOwnerIsGone(() => UpdateRemote(update, attempt + 1, 0,
                                             onLocalState: null,
-                                            correlationId: corr, allOrNothing: allOrNothing,
+                                            correlationId: corr, allOrNothing: allOrNothing, sent: sentNow, order: order,
                                             ownerSaidNeverApplied: true)),
                                         attachToCaller: false);
                                     return;
@@ -3106,7 +3203,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                             if (err.Code is MeshNodeErrorCode.OwnerDisposing
                                                     or MeshNodeErrorCode.OwnerNotReady
                                                     or MeshNodeErrorCode.Conflict
-                                                && attempt < MaxOwnerDisposingReenqueues)
+                                                && attempt < MaxOwnerDisposingReenqueues
+                                                // The refusal of an overtaken repeat is final (#9206).
+                                                && (repeated is null || err.Code != MeshNodeErrorCode.Conflict))
                                             {
                                                 // 🚨 A Conflict says the owner is provably PAST
                                                 // the base we diffed against — it committed the
@@ -3156,7 +3255,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                                             onLocalState: onLocalState is null
                                                                 ? null
                                                                 : _ => onLocalState(null),
-                                                            correlationId: corr, allOrNothing: allOrNothing,
+                                                            correlationId: corr, allOrNothing: allOrNothing, sent: sentNow, order: order,
                                                             // 🚨 #3477 — same rule as the LATE arm.
                                                             ownerSaidNeverApplied: err.Code
                                                                 is MeshNodeErrorCode.OwnerDisposing
@@ -3356,7 +3455,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                                     onLocalState: onLocalState is null
                                                         ? null
                                                         : _ => onLocalState(null),
-                                                    correlationId: corr, allOrNothing: allOrNothing,
+                                                    correlationId: corr, allOrNothing: allOrNothing, sent: sentNow, order: order,
                                                     ownerSaidNeverApplied: true),
                                                     // Nothing landed: a join that expires releases the
                                                     // queue slot exactly as the re-attempt would have.

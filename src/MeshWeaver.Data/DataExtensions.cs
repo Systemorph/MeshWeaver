@@ -2132,6 +2132,29 @@ public static class DataExtensions
     }
 
     /// <summary>
+    /// Whether <paramref name="live"/> already holds everything the patch asks for, its audit stamp aside:
+    /// merging it changes nothing and refuses nothing (MeshWeaver#9206).
+    /// </summary>
+    internal static bool AlreadyHolds(
+        System.Text.Json.Nodes.JsonObject live,
+        System.Text.Json.Nodes.JsonObject patch,
+        string? baseValues,
+        System.Text.Json.JsonSerializerOptions jsonOpts)
+    {
+        var merged = live.DeepClone().AsObject();
+        var asked = patch.DeepClone().AsObject();
+        foreach (var stamp in new[] { "LastModified", "LastModifiedBy", "Version" })
+            asked.Remove(jsonOpts.PropertyNamingPolicy?.ConvertName(stamp) ?? stamp);
+        var refused = false;
+        Serialization.MeshNodePatchMerge.Apply(merged, asked,
+            string.IsNullOrEmpty(baseValues)
+                ? null
+                : System.Text.Json.Nodes.JsonNode.Parse(baseValues) as System.Text.Json.Nodes.JsonObject,
+            _ => refused = true);
+        return !refused && System.Text.Json.Nodes.JsonNode.DeepEquals(merged, live);
+    }
+
+    /// <summary>
     /// After a merge that CHANGED the node: when the sender is a person or service and the patch
     /// named no author, the sender is recorded as the author. A raw client patch that omits
     /// <c>lastModifiedBy</c> would otherwise credit the change to the PREVIOUS author. Applied only
@@ -3289,6 +3312,24 @@ public static class DataExtensions
                     // reordered/stale cross-hub patch merge instead of flapping; falls back to the
                     // monotonic-trigger guard + last-write-wins when no base is carried.
                     var preMergeNode = currentNode.DeepClone().AsObject();
+                    // #9206: the repeat of a write that a later one of the same writer has overtaken.
+                    if (request.Message.RepeatOfVersion is { } basedOn
+                        && NextMeshNodeVersion(preMergeNode, versionKey) - 1 != basedOn)
+                    {
+                        if (!AlreadyHolds(currentNode, patchNode, request.Message.BaseValues?.Content, jsonOpts))
+                        {
+                            hub.NoteRequestStage(request.Id, "PATCH_REPEAT_OVERTAKEN");
+                            commitAdmission.Abandon();
+                            AckOnce(false, new MeshNodeError(
+                                MeshNodeErrorCode.Conflict, hubPath,
+                                "a later save of this node was applied before this one could be repeated — this "
+                                + "save was NOT repeated, so it cannot replace the later one; re-read the node "
+                                + "and re-apply if the change is still required"));
+                            return null;
+                        }
+                        // Nothing to add: answered like every patch that changes nothing, below.
+                        patchNode = new System.Text.Json.Nodes.JsonObject();
+                    }
                     var refusedKeys = ApplyMeshNodeMerge(currentNode, patchNode, isMeshNode: true,
                         request.Message, jsonOpts, mergeGuardLogger, hubPath, request.AccessContext);
                     // 🚨 Owner-side no-change backstop: a patch whose every value already matches
@@ -3319,7 +3360,31 @@ public static class DataExtensions
                         {
                             System.Threading.Interlocked.Exchange(
                                 ref committedVersion, NextMeshNodeVersion(preMergeNode, versionKey) - 1);
-                            AckOnce(true);
+                            // #9206: the state this patch finds in place may still be on its way to the
+                            // store. "Nothing to change" is then answered with THAT write's outcome. The
+                            // echo watcher's own bound ends the wait; nothing blocks the turn.
+                            if (postCommitFlush?.PendingFlush(liveEntity) is { } running)
+                            {
+                                hub.NoteRequestStage(request.Id, "PATCH_NOCHANGE_AWAITS_FLUSH");
+                                var waitDetach = new SingleAssignmentDisposable();
+                                waitDetach.Disposable = hub.RegisterForDisposalDetachable(running
+                                    .Take(1)
+                                    .Finally(waitDetach.Dispose)
+                                    .Subscribe(
+                                        stored =>
+                                        {
+                                            if (stored)
+                                                AckOnce(true);
+                                            else
+                                                AckOnce(false, new MeshNodeError(
+                                                    MeshNodeErrorCode.Unknown, hubPath,
+                                                    "the save this one relies on was not stored, so this one is "
+                                                    + "not stored either — re-apply it"));
+                                        },
+                                        ex => AckOnce(false, ClassifyPatchException(ex, hubPath))));
+                            }
+                            else
+                                AckOnce(true);
                         }
                         return null;
                     }
