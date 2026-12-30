@@ -152,7 +152,8 @@ public class AReleaseCreateIsAnsweredByItsCommitTest(ITestOutputHelper output) :
     [Fact(Timeout = 120_000)]
     public async Task AnExpiredWait_ThatTheRecutRepairs_WritesNoError()
     {
-        var (settle, log) = await RestoreAfterAsync(ReleaseFailureClass.Expired);
+        var (settle, log) = await RestoreAfterAsync(
+            ReleaseFailureClass.Expired, TestContext.Current.CancellationToken);
 
         settle.ReleasePath.Should().NotBeNull();
         log.Should().NotContain(l => l.Level >= LogLevel.Error,
@@ -169,7 +170,8 @@ public class AReleaseCreateIsAnsweredByItsCommitTest(ITestOutputHelper output) :
     [Fact(Timeout = 120_000)]
     public async Task ARefusedCreate_StaysAnError_EvenWhenTheRecutRepairsIt()
     {
-        var (settle, log) = await RestoreAfterAsync(ReleaseFailureClass.Refused);
+        var (settle, log) = await RestoreAfterAsync(
+            ReleaseFailureClass.Refused, TestContext.Current.CancellationToken);
 
         settle.ReleasePath.Should().NotBeNull();
         log.Should().Contain(l => l.Level == LogLevel.Error
@@ -177,7 +179,7 @@ public class AReleaseCreateIsAnsweredByItsCommitTest(ITestOutputHelper output) :
     }
 
     private async Task<(ReleasePostCondition.Settle Settle, ImmutableArray<(LogLevel Level, string Message)> Log)>
-        RestoreAfterAsync(string failureClass)
+        RestoreAfterAsync(string failureClass, System.Threading.CancellationToken cancellationToken)
     {
         var typePath = $"{TestPartition}/ReleaseRecut{failureClass}{Guid.NewGuid().ToString("N")[..8]}";
         var typeNode = await SeedTypeAsync(typePath);
@@ -190,7 +192,7 @@ public class AReleaseCreateIsAnsweredByItsCommitTest(ITestOutputHelper output) :
                 NodeTypeBuildState.ReleaseCreateOutcome.Failed("the first attempt's reason", attempted, failureClass),
                 log)
             .Should().Within(TestTimeouts.Convergence)
-            .Emit("Restore always answers exactly once", cancellationToken: TestContext.Current.CancellationToken);
+            .Emit("Restore always answers exactly once", cancellationToken: cancellationToken);
         settle.ReleasePath.Should().Be(attempted, "the re-cut reuses the first attempt's id");
         return (settle, [.. log.Lines]);
     }
