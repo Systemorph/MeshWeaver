@@ -62,6 +62,9 @@ public static class AreaFrameClassifier
     /// one, and auto-filing an incident for it. It is part of <see cref="IsTransientFrame"/>: the
     /// address comes back and the client's own resubscribe renders the real content, so a waiter
     /// must keep waiting rather than give up.</para>
+    ///
+    /// <para>Also served while an area waits to open a read again that gave up on an unreachable owner
+    /// (#10488); there the area's own host renders the content.</para>
     /// </summary>
     public const string HubRecyclingId = "hub-recycling";
 
