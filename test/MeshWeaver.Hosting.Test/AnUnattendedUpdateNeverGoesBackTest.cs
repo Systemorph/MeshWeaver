@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Reactive;
@@ -16,6 +17,7 @@ using MeshWeaver.Mesh.Services;
 using MeshWeaver.PluginCatalog;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -359,6 +361,88 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
             .Where(_ => !starting.MayWatch(gone))
             .Take(1).Timeout(TestTimeouts.Convergence).Await(ct);
         Assert.True(starting.MayWatch(Origin));
+    }
+
+    /// <summary>A failed read of the catalog nodes is asked again after a wait, and the answer completes the set.</summary>
+    [Fact(Timeout = 180_000)]
+    public async Task AFailedReadOfTheCatalogs_IsRetriedAfterAWait()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string gone = "github.com/acme/gone";
+        var reads = 0;
+        var waits = new ConcurrentQueue<int>();
+        using var starting = new PluginUpdateWatcher(Mesh)
+        {
+            ReadCatalogs = () => Interlocked.Increment(ref reads) <= 2
+                ? Observable.Throw<IReadOnlyList<MeshNode>>(new InvalidOperationException("the catalogs cannot be read"))
+                : Observable.Return<IReadOnlyList<MeshNode>>([]),
+            CatalogRetryDelay = retry =>
+            {
+                waits.Enqueue(retry);
+                return TimeSpan.FromMilliseconds(200);
+            },
+        };
+
+        starting.Start();
+        Assert.Equal(1, Volatile.Read(ref reads));
+        Assert.True(starting.MayWatch(gone));
+
+        await Observable.Interval(TimeSpan.FromMilliseconds(20)).StartWith(0L)
+            .Where(_ => !starting.MayWatch(gone))
+            .Take(1).Timeout(TestTimeouts.Convergence).Await(ct);
+        Assert.Equal(3, Volatile.Read(ref reads));
+        Assert.Equal([1, 2], waits);
+        Assert.True(starting.MayWatch(Origin));
+    }
+
+    /// <summary>The waits grow and stay bounded, however long the read keeps failing.</summary>
+    [Theory]
+    [InlineData(1, 30)]
+    [InlineData(2, 60)]
+    [InlineData(6, 960)]
+    [InlineData(7, 1800)]
+    [InlineData(int.MaxValue, 1800)]
+    public void TheWaitBetweenCatalogReads_GrowsToHalfAnHour(int retry, double seconds)
+    {
+        using var watcher = new PluginUpdateWatcher(Mesh);
+        Assert.Equal(seconds, watcher.CatalogRetryDelay(retry).TotalSeconds);
+    }
+
+    /// <summary>The test host starts the hosted watcher and these tests start it again: a green build is still
+    /// one reaction.</summary>
+    [Fact(Timeout = 180_000)]
+    public async Task StartingTwice_ReactsToAGreenBuildOnce()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var log = new Said();
+        using var twice = new PluginUpdateWatcher(Mesh, log);
+        twice.Start();
+        twice.Start();
+
+        await GreenBuild("first", ct);
+        await log.Until("built green at first", ct);
+        await GreenBuild("second", ct);
+        await log.Until("built green at second", ct);
+
+        Assert.Equal(1, log.Count("built green at first"));
+        Assert.Equal(1, log.Count("built green at second"));
+    }
+
+    private sealed class Said : ILogger<PluginUpdateWatcher>
+    {
+        private readonly ConcurrentQueue<string> lines = new();
+
+        public int Count(string text) => lines.Count(line => line.Contains(text, StringComparison.Ordinal));
+
+        public Task Until(string text, CancellationToken ct) => Observable.Interval(TimeSpan.FromMilliseconds(20))
+            .StartWith(0L).Where(_ => Count(text) > 0).Take(1).Timeout(TestTimeouts.Convergence).Await(ct);
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => lines.Enqueue(formatter(state, exception));
     }
 
     /// <summary>A listing without a released version names only its series, which is no older release.</summary>
