@@ -913,8 +913,6 @@ public static class MeshExtensions
         string operation, string subject, TimeSpan budget, string initialStage, Action<TimeoutTerminal> reportTimeout)
     {
         private string stage = initialStage;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> outstanding =
-            new(StringComparer.OrdinalIgnoreCase);
         // WHEN each stage was entered (#9855): a stalled verdict named only the stage it ended in, so
         // a move that stalled at delete-source could not say whether the delete was slow or the copy
         // had spent the budget before it. The timeline answers that from the one line that is logged.
@@ -931,19 +929,16 @@ public static class MeshExtensions
         /// <summary>Every stage entered so far, with the seconds after the request it was entered at.</summary>
         internal string Timeline() => DescribeTimeline(System.Threading.Volatile.Read(ref entered));
 
-        /// <summary>Marks a target write the stalled verdict must name until it settles.</summary>
-        public void Outstanding(string path)
-        {
-            if (outstanding.TryAdd(path, 0))
-                System.Threading.Interlocked.Increment(ref issued);
-        }
-
-        public void Settled(string path) => outstanding.TryRemove(path, out _);
+        /// <summary>
+        /// The operation asked for one target write. Never taken back: a withdrawn create answers at once,
+        /// and a list it left on answering lost it before the verdict could count it.
+        /// </summary>
+        public void Issued(string path) => ImmutableInterlocked.Update(ref issued, paths => paths.Add(path));
 
         // HOW FAR the target writes got (MeshWeaver#10467): the paths still outstanding, cut at ten, could
         // not tell a copy that was writing steadily but too slowly from one that a single leg had stopped.
         private int planned;
-        private int issued;
+        private ImmutableHashSet<string> issued = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
         private ImmutableDictionary<string, TimeSpan> landed =
             ImmutableDictionary.Create<string, TimeSpan>(StringComparer.OrdinalIgnoreCase);
         private MeshWeaver.Mesh.Threading.CopyCreates? creates;
@@ -967,14 +962,14 @@ public static class MeshExtensions
             var total = System.Threading.Volatile.Read(ref planned);
             if (total == 0)
                 return current;
-            // First the decision, then the counts: after GiveUp no further write starts, so what is open
-            // and had not started is final. `landed` is read after `open`, and a write that landed in
-            // between counts as written, not as running.
+            // First the decision, then the counts: after GiveUp no further write starts, so what was asked
+            // for and had not started is final. `landed` is read last, and a write that landed in between
+            // counts as written, not as running. Every planned write is in exactly one of the groups.
             var givenUp = creates?.GiveUp();
-            var open = outstanding.Keys.ToImmutableArray();
-            var neverIssued = total - System.Threading.Volatile.Read(ref issued);
+            var asked = System.Threading.Volatile.Read(ref issued);
+            var neverIssued = total - asked.Count;
             var written = System.Threading.Volatile.Read(ref landed);
-            var unanswered = open.Where(p => !written.ContainsKey(p)).ToImmutableArray();
+            var unanswered = asked.Where(p => !written.ContainsKey(p)).ToImmutableArray();
             var running = unanswered.Where(p => givenUp?.Started.Contains(p) != false).ToImmutableArray();
             var withdrawn = unanswered.Except(running)
                 .Select(p => (Path: p, Stage: givenUp?.Withdrawn.GetValueOrDefault(p) ?? "not begun"))
@@ -11933,11 +11928,11 @@ public static class MeshExtensions
                     ImmutableInterlocked.Update(ref written, w => w.Add(retargeted.Path));
                     copyProgress.Landed(retargeted.Path);
                 });
-            // Which TARGET creates are still outstanding is what a stalled verdict has to name.
+            // Which TARGET creates have not been written is what a stalled verdict has to name.
             return Observable.Defer(() =>
             {
-                copyProgress.Outstanding(retargeted.Path);
-                return create.Finally(() => copyProgress.Settled(retargeted.Path));
+                copyProgress.Issued(retargeted.Path);
+                return create;
             });
         }
 

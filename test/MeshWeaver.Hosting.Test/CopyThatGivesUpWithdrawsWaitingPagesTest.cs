@@ -214,6 +214,15 @@ public class CopyThatGivesUpWithdrawsWaitingPagesTest(ITestOutputHelper output) 
         foreach (var path in stored.Select(n => n.Path).Except(answer.Written, StringComparer.OrdinalIgnoreCase))
             (answer.Error ?? "").Should().Contain("still being written: " + path,
                 "a page that is at the target was counted as written, or named as still being written");
+
+        // A withdrawn page answers at once; the verdict must count it all the same.
+        (Count(@"(\d+) of \d+ written") + Count(@"(\d+) still being written") + Count(@"(\d+) withdrawn before they started"))
+            .Should().Be(Count(@"\d+ of (\d+) written"), "every planned page is in exactly one group: " + answer.Error);
+
+        int Count(string pattern)
+            => System.Text.RegularExpressions.Regex.Match(answer.Error ?? "", pattern) is { Success: true } found
+                ? int.Parse(found.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture)
+                : 0;
     }
 
     private void SlowTree(string root, int pages, TimeSpan cost)
