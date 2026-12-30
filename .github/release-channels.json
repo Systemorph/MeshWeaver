@@ -319,7 +319,7 @@
         },
         {
           "workflow": "main-cd.yml",
-          "job": "control-promote",
+          "job": "control-first",
           "repositories": [
             "memex-control"
           ],
@@ -327,7 +327,7 @@
             "meshweaver.azurecr.io",
             "cr.meshweaver.cloud"
           ],
-          "state": "identity tags of the accepted control image"
+          "state": "the accepted control image, forward only within the line; one run at a time (the job's concurrency group)"
         },
         {
           "workflow": "hosting-operator.yml",
@@ -373,7 +373,7 @@
         },
         {
           "workflow": "main-cd.yml",
-          "job": "control-promote",
+          "job": "control-first",
           "repositories": [
             "memex-control"
           ],
@@ -381,7 +381,7 @@
             "meshweaver.azurecr.io",
             "cr.meshweaver.cloud"
           ],
-          "state": "identity tags of the accepted control image of a run on branch main3"
+          "state": "the accepted control image of a run on branch main3, forward only within the line; one run at a time (the job's concurrency group)"
         }
       ]
     },
