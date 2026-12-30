@@ -241,11 +241,23 @@ internal static class ReleasePostCondition
         // same violation on a pod being replaced is the pod's own teardown cutting the create short,
         // and the record it would leave behind is re-settled by the replica that replaces it. The
         // sentence is identical; only the level says which of the two an operator is reading.
-        logger?.Log(
-            IsLeaving(survivor) ? LogLevel.Warning : LogLevel.Error,
-            "[ReleasePostCondition] {HubPath}: {Violation}.{FirstFailure} Re-cutting the release from "
-            + "the bytes this compile produced (no recompile) — see issue #781.",
-            nodeTypePath, violation, firstFailure);
+        //
+        // 🚨 And an EXPIRED WAIT is not a fault yet (#10475): nothing was refused, and the re-cut
+        // below settles it at the same id, usually by finding the release already there. It is an
+        // Error only if that fails, which has its own line. A refused or faulted create stays an
+        // Error even when the re-cut repairs it, because the refusal is what needs looking at.
+        if (firstAttempt.FailureClass == ReleaseFailureClass.Expired)
+            logger?.LogWarning(
+                "[ReleasePostCondition] {HubPath}: {Violation}.{FirstFailure} Asking again at the same "
+                + "release id (no recompile). Nothing to do: an Error line follows only if that does "
+                + "not settle it either.",
+                nodeTypePath, violation, firstFailure);
+        else
+            logger?.Log(
+                IsLeaving(survivor) ? LogLevel.Warning : LogLevel.Error,
+                "[ReleasePostCondition] {HubPath}: {Violation}.{FirstFailure} Re-cutting the release from "
+                + "the bytes this compile produced (no recompile) — see issue #781.",
+                nodeTypePath, violation, firstFailure);
 
         // Under SYSTEM, and with the requester cleared so TryCreateReleaseNode does not re-attempt
         // the very attribution that was refused. RunAsSystem (not Observable.Using over
