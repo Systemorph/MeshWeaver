@@ -164,7 +164,7 @@ running version, the version that keeps running, and what unblocks it.
   process that wrote them. A note in the old wording counts as the same hold and takes the new wording
   with its next ticket. Pinned by `TwoPlatformsAgreeOnTheFloorHoldTest`.
 - 🚨 **The process on the newer platform decides** (MeshWeaver#10317). Once the roll reaches the floor, the
-  newer process ends the floor hold and either installs, reminds, or holds for the sync source. The older
+  newer process ends the floor hold and either installs, reminds, or holds for the sync source or a dependency. The older
   process still finds the floor unmet; it used to write its hold back over that decision and send a second
   ticket. The newer process now states `floorMet` ("{version} needs platform ≥ {floor}") and `floorMetAt` on
   the record in the same write that ends the hold, and a process for which that very floor is unmet records

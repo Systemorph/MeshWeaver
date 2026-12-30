@@ -36,12 +36,14 @@ public class TwoPlatformsAgreeOnTheFloorHoldTest(ITestOutputHelper output)
     private string running = OldPlatform;
     private readonly Landed landed = new();
     private readonly Inbox inbox = new();
+    private readonly Modules modules = new();
 
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder) => base.ConfigureMesh(builder)
         .AddPluginCatalog()
         .ConfigureServices(services => services
             .AddSingleton<IPartitionSourceTracking>(landed)
             .AddSingleton<IPackageHoldDispatch>(inbox)
+            .AddSingleton<ILoadedPackageModules>(modules)
             // Transient: every floor decision reads the platform of the process whose turn it is.
             .AddTransient(_ => new RunningPlatformVersionOverride(running)));
 
@@ -56,6 +58,15 @@ public class TwoPlatformsAgreeOnTheFloorHoldTest(ITestOutputHelper output)
 
         public IObservable<SyncedModuleVersions> SyncedModules(string partition) =>
             Observable.Return(SyncedModuleVersions.Of([new KeyValuePair<string, string>(partition, Hash)]));
+    }
+
+    /// <summary>The modules the processes have loaded; none unless a test says so.</summary>
+    private sealed class Modules : ILoadedPackageModules
+    {
+        public ImmutableDictionary<string, LoadedPackageModule> Loaded { get; set; } =
+            ImmutableDictionary<string, LoadedPackageModule>.Empty;
+
+        public IObservable<ImmutableDictionary<string, LoadedPackageModule>> Read() => Observable.Return(Loaded);
     }
 
     private sealed class Inbox : IPackageHoldDispatch
@@ -285,6 +296,40 @@ public class TwoPlatformsAgreeOnTheFloorHoldTest(ITestOutputHelper output)
         Assert.Equal(settled.Record.HeldUpdate, after.Record.HeldUpdate);
         Assert.Equal(settled.Record.HeldSince, after.Record.HeldSince);
         Assert.Equal(syncOwned && !theOlderPassedFirst ? 0 : 1, inbox.Tickets.Count);
+    }
+
+    /// <summary>The newer platform meets the floor and then holds for a dependency: that hold replaces the floor
+    /// hold in one write, and the older platform leaves it alone too.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADependencyHoldAfterAMetFloor_IsLeftAloneByTheOlderPlatform(bool theOlderPassedFirst)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = theOlderPassedFirst ? "DependentOldFirst" : "DependentNewFirst";
+        landed.Tracked = false;
+        modules.Loaded = modules.Loaded.SetItem("Other", new LoadedPackageModule("Other.Module", "1.0.0"));
+        await Install(id, ct);
+        var candidate = Listed(id, Newer, Floor) with { Requires = ["Other@^2.0.0"] };
+        if (theOlderPassedFirst)
+            await Pass(OldPlatform, candidate, ct);
+        var before = await Stored(id, ct);
+
+        var held = await Pass(Floor, candidate, ct);
+        Assert.True(PackageDependencyFloorGate.IsDependencyHold(held.Record.HeldUpdate), held.Record.HeldUpdate);
+        Assert.Equal(before.Version + 1, held.Version);
+
+        for (var round = 0; round < 3; round++)
+        {
+            await Pass(OldPlatform, candidate, ct);
+            await Pass(Floor, candidate, ct);
+        }
+
+        var after = await Stored(id, ct);
+        Assert.Equal(held.Version, after.Version);
+        Assert.Equal(held.Record.HeldUpdate, after.Record.HeldUpdate);
+        Assert.Equal(held.Record.HeldSince, after.Record.HeldSince);
+        Assert.Equal(theOlderPassedFirst ? 1 : 0, inbox.Tickets.Count);
     }
 
     /// <summary>The instance went back to the older platform for good, or the floor was raised: the hold is stated.</summary>
