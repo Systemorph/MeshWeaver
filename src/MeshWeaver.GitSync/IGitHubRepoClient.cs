@@ -111,6 +111,23 @@ public interface IGitHubRepoClient
         => Observable.Return(false);
 
     /// <summary>
+    /// The commits in the history of <paramref name="headSha"/> that changed
+    /// <paramref name="filePath"/>, newest first — at most one page of them. An import asks it for a
+    /// package's floor witness, which only the commits that stamp a floor change (MeshWeaver#10258).
+    ///
+    /// <para>The default implementation answers an empty list: a provider that cannot ask offers no
+    /// older commit, and the import holds as before.</para>
+    /// </summary>
+    /// <param name="repositoryUrl">The repository.</param>
+    /// <param name="filePath">The repo-relative path, slash-separated.</param>
+    /// <param name="headSha">The commit whose history is listed.</param>
+    /// <param name="accessToken">The token to read the repository with; empty for anonymous.</param>
+    /// <returns>One value: the commit shas. Faults when the provider's answer is an error.</returns>
+    IObservable<IReadOnlyList<string>> ListCommitsTouching(
+        string repositoryUrl, string filePath, string headSha, string accessToken)
+        => Observable.Return<IReadOnlyList<string>>([]);
+
+    /// <summary>
     /// The repository's CANONICAL identity as GitHub reports it right now — the answer to
     /// "which repository is this url actually pointing at today".
     ///
