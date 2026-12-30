@@ -363,6 +363,7 @@ public class MeshNodeBindingExtensionsTest
 
         MeshNodeBindingExtensions.SetField(root, "windows/z-ai~1new", JsonValue.Create(7), options.PropertyNamingPolicy, type);
         MeshNodeBindingExtensions.SetField(root, "windows/z-ai~1glm", null, options.PropertyNamingPolicy, type);
+        MeshNodeBindingExtensions.SetField(root, "windows/never-set", null, options.PropertyNamingPolicy, type);
         MeshNodeBindingExtensions.SetField(root, "rank", null, options.PropertyNamingPolicy, type);
 
         var read = root.Deserialize<WindowContent>(options)!;

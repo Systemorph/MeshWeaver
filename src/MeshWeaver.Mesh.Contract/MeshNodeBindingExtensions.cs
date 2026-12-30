@@ -578,8 +578,8 @@ public static class MeshNodeBindingExtensions
     /// Whether clearing the leaf must REMOVE its key, because the reader could not hold a null there: an
     /// entry of a map with non-nullable values (<c>contextWindowTokens/{model id}</c>, a map to
     /// <c>int</c>). A stored null there made the WHOLE content fail to deserialize. When no CLR type is
-    /// known, a number or a switch is treated the same way: absent reads as "not set" for every member
-    /// type, null only for some.
+    /// known, a number or a switch is treated the same way, and a key that is not there stays away: absent
+    /// reads as "not set" for every member type, null only for some.
     /// </summary>
     /// <param name="segments">The field path.</param>
     /// <param name="rootType">The CLR type of the root, or null when unknown.</param>
@@ -587,7 +587,7 @@ public static class MeshNodeBindingExtensions
     private static bool NullIsNoValue(string[] segments, Type? rootType, JsonNode? existing)
     {
         if (rootType is null)
-            return existing?.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False;
+            return existing?.GetValueKind() is null or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False;
         return ContainerType(segments, rootType) is { } container
                && DictionaryValueType(container) is { IsValueType: true } value
                && Nullable.GetUnderlyingType(value) is null;
