@@ -1730,7 +1730,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
 
     private void LogFeedReopen(Exception ex, string? area, string dataId, TimeSpan wait)
         => logger.LogWarning(ex,
-            "Data feed {DataId} of area {Area} on {Hub} gave up on its owner — it is opened again in {Wait}",
+            "Data feed {DataId} of area {Area} on {Hub} gave up on its owner — it is opened again in {Wait} or slightly later",
             dataId, area ?? "(default)", Hub.Address, wait);
 
     /// <summary>
