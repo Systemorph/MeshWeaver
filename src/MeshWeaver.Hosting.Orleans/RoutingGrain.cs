@@ -4,6 +4,7 @@ using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
 using MeshWeaver.Connection.Orleans;
+using MeshWeaver.Data;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
@@ -1002,6 +1003,62 @@ internal class RoutingGrain(
     }
 
     /// <summary>
+    /// What to do with a NACK whose sender's path names no node, so no grain can carry it (#10332).
+    ///
+    /// <para><b>A stream's closing error between two ends that are both gone is recorded at Debug.</b>
+    /// When a node is removed, its hub ends each open stream with a <see cref="StreamErrorEvent"/>. If the
+    /// viewer has closed the page, its address is RELEASED and refuses that message for good; and the
+    /// sender's node is the one just removed. The refusal would tell the sender to stop pushing on a
+    /// stream it has already ended, and nobody awaits a <see cref="StreamErrorEvent"/>.</para>
+    ///
+    /// <para><b>Everything else stays LOUD:</b> any other message (a request leaves its sender waiting, and
+    /// a data change means a hub that outlived its node is still pushing, MeshWeaver.Plugins#8928); a
+    /// refusal that is not terminal; and a sender whose path could not be resolved, which says nothing
+    /// about its node.</para>
+    /// </summary>
+    /// <param name="noNode">Why the sender cannot be reached.</param>
+    /// <param name="senderResolved">False when the sender's path resolution gave no answer.</param>
+    /// <param name="delivery">The original delivery whose failure was being reported.</param>
+    /// <param name="errorType">The verdict the NACK carried.</param>
+    /// <param name="targetUnserved">Whether the router itself found that nobody serves the target.</param>
+    /// <param name="failureMessage">The original failure, which nobody will now hear about.</param>
+    /// <param name="logUndeliverable">The loud, windowed report.</param>
+    /// <param name="logger">Logger for the Debug record.</param>
+    /// <returns>One <see cref="Unit"/>, then completion, on both branches.</returns>
+    internal static IObservable<Unit> AnswerNackToSenderWithoutNode(
+        Exception noNode,
+        bool senderResolved,
+        IMessageDelivery delivery,
+        ErrorType errorType,
+        bool targetUnserved,
+        string failureMessage,
+        Func<Exception, IObservable<Unit>> logUndeliverable,
+        ILogger logger)
+    {
+        // The released verdict is the pair: nobody serves the target, and it will not come back.
+        if (!senderResolved || !targetUnserved || errorType != ErrorType.NotFound || !EndsAStreamWithAnError(delivery))
+            return logUndeliverable(noNode);
+
+        RoutingGrainTrace.Write(
+            $"RoutingGrain.RouteMessage FAILURE_STREAM_ENDS_GONE_DROPPED id={delivery.Id} sender={delivery.Sender}");
+        logger.LogDebug(
+            "[ROUTE] Dropped the {ErrorType} DeliveryFailure for {DeliveryId}: the refused message ended a stream, "
+            + "its subscriber {Target} was released, and its sender {Sender} has no node any more, so there is "
+            + "nobody left to tell. Original failure: {FailureMessage}",
+            errorType, delivery.Id, delivery.Target, delivery.Sender, failureMessage);
+        return Observable.Return(Unit.Default);
+    }
+
+    // A routed payload is always packaged, so its type is read from the JSON's own discriminator.
+    private static bool EndsAStreamWithAnError(IMessageDelivery delivery) => delivery.Message switch
+    {
+        StreamErrorEvent => true,
+        RawJson { Content: { } content } =>
+            DeliveryPayloadBounds.Discriminator(content) == nameof(StreamErrorEvent),
+        _ => false,
+    };
+
+    /// <summary>
     /// Is this the grain saying "not through this transport, not here"? Orleans wraps a thrown grain
     /// exception on its way back to the caller, so the test walks the inner chain — matching by type
     /// only, never by message text.
@@ -1609,13 +1666,18 @@ internal class RoutingGrain(
                 .SelectMany(resolution =>
                 {
                     if (resolution is null || !string.IsNullOrEmpty(resolution.Remainder))
-                        return LogUndeliverableNack(new InvalidOperationException(
-                            $"The sender's host address '{senderPath}' is neither a pod-process hub nor a node "
-                            + (resolution is null
-                                ? "(it resolves to nothing)"
-                                : $"(closest node '{resolution.Prefix}', remainder '{resolution.Remainder}')")
-                            + ", so no directed transport reaches it — forward traffic to it is answered NotFound too."),
-                            "the sender's path resolution (no node, so no grain call was made)");
+                        return AnswerNackToSenderWithoutNode(
+                            new InvalidOperationException(
+                                $"The sender's host address '{senderPath}' is neither a pod-process hub nor a node "
+                                + (resolution is null
+                                    ? "(it resolves to nothing)"
+                                    : $"(closest node '{resolution.Prefix}', remainder '{resolution.Remainder}')")
+                                + ", so no directed transport reaches it — forward traffic to it is answered NotFound too."),
+                            senderResolved: resolution is not null,
+                            delivery, errorType, targetUnserved, failureMessage,
+                            noNode => LogUndeliverableNack(
+                                noNode, "the sender's path resolution (no node, so no grain call was made)"),
+                            logger);
                     return DeliverNackToGrainObservable(
                             () => grainFactory.GetGrain<IMessageHubGrain>(resolution.Prefix)
                                 .DeliverMessage(failureDelivery),
