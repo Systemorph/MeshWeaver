@@ -285,8 +285,8 @@ when the alert shipped, and the maintainer may change either. The proofs are
   `MeshWeaver.Fleet.Control` and `MeshWeaver.SelfUpdate.Aks` and closes the type set — see
   [Closed Type Set](../ClosedTypeSet)). Its own lane (`control-image` → `control-acceptance` →
   `control-promote`) stays outside the fleet's delivery verdict, and `control-promote` writes only
-  identity tags: `<core7>` and `main`. The version tag and the line pointers are written by
-  `control-first`, in the same main-cd run that built and accepted the control image: control
+  the commit's own tag, `<core7>`. The version tag, `main` and the line pointers are written by
+  `control-first`, one run at a time and never backwards, in the same main-cd run that built and accepted the control image: control
   deploys FIRST (policy `platform-deploy-control-first`) and waits for nothing else — not `arm`, not
   a pair tag, not a MeshWeaver.Plugins verdict. It reads no pair tag at all; the version it writes
   is this run's own `V_CONTROL`. The fleet is offered the build only after control runs it (`arm`

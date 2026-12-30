@@ -2754,9 +2754,6 @@ jobs:
       STAGING: ${{ needs.gate.outputs.staging_tag }}
       SHA: ${{ needs.gate.outputs.short_sha }}
       V_CONTROL: ${{ needs.control-image.outputs.version }}
-      # The line's floating label (`main`, `main3`) — never a literal `main` (policy
-      # `major-lines-run-separately`).
-      LABEL: ${{ needs.gate.outputs.label }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -2786,24 +2783,23 @@ jobs:
         env:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
         run: bash .github/scripts/registry-login.sh "${{ env.REGISTRY }}" "${{ env.REGISTRY_PUBLISHER }}"
-      - name: Tag memex-control:<sha>, :<line label> (ACR, then the fleet registry) — identity only, never the version
+      - name: Tag memex-control:<sha> (ACR, then the fleet registry) — the commit's own tag, nothing that moves
+        id: control_identity   # executed by test-cd-steps.py (stubbed registries)
         env:
           CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}   # MeshWeaver#7530: the mirror is admitted on control (registry-maintenance lease) before it writes the fleet registry
         run: |
           set -euo pipefail
-          # 🚨 IDENTITY TAGS ONLY here. The VERSION tag (what a Continuous record with `updatePattern:
+          # 🚨 THE COMMIT'S OWN TAG ONLY, never the line's label (#10485). Two CD runs overlap by design and
+          # nothing serializes this job: on 2026-12-30 the run of an OLDER commit moved `main` between the
+          # newer run's copy and its readback, so the newer build went red and `main` went backwards.
+          # `control-first` runs one at a time and moves the label forward only. The VERSION tag (what a Continuous record with `updatePattern:
           # 3.0.0-ci*` rolls to) and the line pointers are written by `control-first`, the next job of
           # this run — for EVERY accepted build, never waiting for the fleet's arming (policy
           # `platform-deploy-control-first`). No `<core7>-p<plugins7>` pair tag: it is retired (policy
           # `platform-module-deploy-separate`); the host commit stays in the promotion record.
-          [ -n "$LABEL" ] || { echo "::error::gate produced no line label — refusing to guess which line's pointer to move"; exit 1; }
-          args=(); margs=()
-          for t in "$SHA" "$LABEL"; do
-            args+=(--tag "${{ env.ACR }}/memex-control:$t"); margs+=("${{ env.REGISTRY }}/memex-control:$t")
-          done
-          docker buildx imagetools create "${args[@]}" "${{ env.ACR }}/memex-control:$STAGING"
-          .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/memex-control:$STAGING" "${margs[@]}"
-          echo "- memex-control \`$SHA\`, \`$LABEL\` — accepted (empty DB · broken NodeType · N−1) and promoted; its version \`$V_CONTROL\` is written next by \`control-first\`" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools create --tag "${{ env.ACR }}/memex-control:$SHA" "${{ env.ACR }}/memex-control:$STAGING"
+          .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/memex-control:$STAGING" "${{ env.REGISTRY }}/memex-control:$SHA"
+          echo "- memex-control \`$SHA\` — accepted (empty DB · broken NodeType · N−1) and promoted; its version \`$V_CONTROL\` is written next by \`control-first\`" >> "$GITHUB_STEP_SUMMARY"
 
   # ────────── CONTROL FIRST (policy `platform-deploy-control-first`) ──────────
   # "after platform we always deploy control": EVERY platform build the control image's own
@@ -2851,6 +2847,9 @@ jobs:
       STAGING: ${{ needs.gate.outputs.staging_tag }}
       V_CONTROL: ${{ needs.control-image.outputs.version }}
       V_MIGRATION: ${{ needs.migration-image.outputs.version }}
+      # The line's floating label (`main`, `main3`) — never a literal `main` (policy
+      # `major-lines-run-separately`).
+      LABEL: ${{ needs.gate.outputs.label }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -2910,8 +2909,8 @@ jobs:
         env:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
         run: bash .github/scripts/registry-login.sh "${{ env.REGISTRY }}" "${{ env.REGISTRY_PUBLISHER }}"
-      - name: "Tag memex-control:<version> (+ the line pointers) — the fleet registry first, ACR's version tag LAST"
-        id: tag_control
+      - name: "Tag memex-control:<version> (+ the line's label and pointers) — the fleet registry first, ACR's version tag LAST"
+        id: tag_control   # executed by test-cd-steps.py (stubbed registries)
         if: steps.control_tags.outputs.action == 'tag'
         env:
           CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}   # MeshWeaver#7530: the mirror is admitted on control (registry-maintenance lease) before it writes the fleet registry
@@ -2923,10 +2922,13 @@ jobs:
           # a specific build (Memex AGENTS.md "NO PINS"; Plugins#2034).
           # Spelled by the one reader (policy `platform-semver-versioning`): `3-latest 3.1-latest` for
           # the SemVer notation, the three pointers for the old one — exactly as phase D spells them.
+          # The line's LABEL moves with them, and only here: this job's concurrency group is what makes
+          # the decision and the write one step, so no other run can move it in between (#10485).
+          [ -n "$LABEL" ] || { echo "::error::gate produced no line label — refusing to guess which line's pointer to move"; exit 1; }
           line_tags() { python3 .github/scripts/platform-version.py line-pointers "$1"; }
           tags=("$V_CONTROL")
-          if [ "$MOVE" = true ]; then read -r -a pointers <<< "$(line_tags "$V_CONTROL")"; tags+=("${pointers[@]}"); fi
-          [ "$MOVE" = true ] || echo "::notice::a newer memex-control version exists — tagging $V_CONTROL only, the line pointers stay"
+          if [ "$MOVE" = true ]; then read -r -a pointers <<< "$(line_tags "$V_CONTROL")"; tags+=("$LABEL" "${pointers[@]}"); fi
+          [ "$MOVE" = true ] || echo "::notice::a newer memex-control version of this line exists — tagging $V_CONTROL only, $LABEL and the line pointers stay"
           margs=(); args=()
           for t in "${tags[@]}"; do margs+=("${{ env.REGISTRY }}/memex-control:$t"); args+=(--tag "${{ env.ACR }}/memex-control:$t"); done
           # The SOURCE is this run's accepted image (control-promote copied the same staging manifest
