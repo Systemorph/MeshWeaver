@@ -24,7 +24,10 @@ internal enum UndecidedReason
     /// <summary>A member was not reachable, or did not answer within the time it has.</summary>
     NoAnswer,
 
-    /// <summary>A member answered with an error, which is also how a build without the question answers.</summary>
+    /// <summary>A member runs a build without the question, so it was not asked (#10454).</summary>
+    QuestionNotKnown,
+
+    /// <summary>A member answered with an error.</summary>
     AnsweredWithError,
 
     /// <summary>A process is still joining.</summary>
@@ -39,6 +42,14 @@ internal enum UndecidedReason
     /// <summary>Two processes host the address.</summary>
     HostedTwice,
 }
+
+/// <summary>
+/// A member did not publish that its build has the question, so nothing was sent to it: during a rolling
+/// update the previous build cannot decode it (#10454).
+/// </summary>
+/// <param name="silo">The member.</param>
+internal sealed class QuestionNotKnownException(SiloAddress silo)
+    : Exception($"{silo} did not publish that its build has this question, so it was not asked.");
 
 /// <summary>The cluster membership as one question round saw it.</summary>
 /// <param name="Version">The membership version. A different version is a different membership.</param>
@@ -336,7 +347,8 @@ internal sealed class UnservedAddressAudit(
     /// that moves explains one round, a member that never answers explains all of them.
     /// </summary>
     private static UndecidedReason? GapOf(MembershipView before, MembershipView after, MemberAnswer[] answers) =>
-        answers.Any(a => a.Gap == UndecidedReason.AnsweredWithError) ? UndecidedReason.AnsweredWithError
+        answers.Any(a => a.Gap == UndecidedReason.QuestionNotKnown) ? UndecidedReason.QuestionNotKnown
+        : answers.Any(a => a.Gap == UndecidedReason.AnsweredWithError) ? UndecidedReason.AnsweredWithError
         : answers.Any(a => a.Gap is not null) || answers.Length != before.Members.Count ? UndecidedReason.NoAnswer
         : after.Joining ? UndecidedReason.Joining
         : after.Version != before.Version ? UndecidedReason.MembershipMoved
@@ -352,10 +364,13 @@ internal sealed class UnservedAddressAudit(
                 // Stopped, unreachable, or a build without the question. It may host the address, so the
                 // round concludes nothing from its silence.
                 logger.LogDebug(ex, "[ROUTE] {Silo} did not say which refused addresses it hosts", silo);
-                return Observable.Return(new MemberAnswer(silo, [],
-                    ex is TimeoutException or OrleansMessageRejectionException or OperationCanceledException
-                        ? UndecidedReason.NoAnswer
-                        : UndecidedReason.AnsweredWithError));
+                return Observable.Return(new MemberAnswer(silo, [], ex switch
+                {
+                    QuestionNotKnownException => UndecidedReason.QuestionNotKnown,
+                    TimeoutException or OrleansMessageRejectionException or OperationCanceledException =>
+                        UndecidedReason.NoAnswer,
+                    _ => UndecidedReason.AnsweredWithError,
+                }));
             })
             .DefaultIfEmpty(new MemberAnswer(silo, [], UndecidedReason.NoAnswer));
 
@@ -496,8 +511,9 @@ internal sealed class UnservedAddressAudit(
     private static string Describe(UndecidedReason? reason) => reason switch
     {
         UndecidedReason.NoAnswer => "a member process did not answer in time or was not reachable",
-        UndecidedReason.AnsweredWithError =>
-            "a member process answered with an error, as a build without the question does",
+        UndecidedReason.QuestionNotKnown =>
+            "a member process runs a build without the question, or has not published its build yet",
+        UndecidedReason.AnsweredWithError => "a member process answered with an error",
         UndecidedReason.Joining => "a process was still joining",
         UndecidedReason.MembershipMoved => "the membership changed while the question was out",
         UndecidedReason.HostedTwice => "two processes host it",

@@ -929,8 +929,14 @@ internal class RoutingGrain(
                 // just joined, and that process may host the address.
                 () => routingPool.Invoke(ct => membership.Refresh(default, ct).AsTask())
                     .Select(_ => ViewOf(membership.CurrentSnapshot)),
-                (silo, addresses) => routingPool.Invoke(ct => localDelivery.On(silo).HostedAmong(addresses).WaitAsync(ct)),
-                (silo, addresses) => routingPool.Invoke(ct => localDelivery.On(silo).ReassertClaims(addresses).WaitAsync(ct)),
+                // During a rolling update a member may run a build without these methods. It cannot decode
+                // the call, so it is not sent (#10454).
+                (silo, addresses) => localDelivery.OnIfItHas(silo, nameof(ISiloLocalDeliveryService.HostedAmong)) is { } asked
+                    ? routingPool.Invoke(ct => asked.HostedAmong(addresses).WaitAsync(ct))
+                    : Observable.Throw<string[]>(new QuestionNotKnownException(silo)),
+                (silo, addresses) => localDelivery.OnIfItHas(silo, nameof(ISiloLocalDeliveryService.ReassertClaims)) is { } host
+                    ? routingPool.Invoke(ct => host.ReassertClaims(addresses).WaitAsync(ct))
+                    : Observable.Throw<Unit>(new QuestionNotKnownException(silo)),
                 meshHub.ServiceProvider.GetService<UnservedAddressAuditOptions>() ?? new UnservedAddressAuditOptions(),
                 logger), null);
             return Volatile.Read(ref unservedAudit);
