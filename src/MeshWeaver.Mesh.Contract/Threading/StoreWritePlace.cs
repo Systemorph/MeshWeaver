@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Reactive.Linq;
 
 namespace MeshWeaver.Mesh.Threading;
@@ -22,6 +23,9 @@ public sealed class StoreWritePlace
     private ImmutableList<Entry> _entries = ImmutableList<Entry>.Empty;
     private long _transitions;
     private int _over;
+    // What the lane entries that are over spent, by phase. Written once per entry, when it leaves.
+    private readonly object _spentGate = new();
+    private StoreWriteWaits _spent;
 
     /// <summary>
     /// Subscribes <paramref name="write"/> with this place as the ambient one, until the write is over. Cold.
@@ -64,10 +68,64 @@ public sealed class StoreWritePlace
                 .Select(entry => new Position(entry, entry.IsRunning, entry.Lane.QueueMark))
                 .ToImmutableArray());
 
+    /// <summary>
+    /// How long the write has spent in each place so far, over every lane it entered (MeshWeaver#9572).
+    /// Time in no lane is not in it: the caller has the write's total and the rest is "elsewhere".
+    /// </summary>
+    /// <returns>The time per place, the still open lane entries included.</returns>
+    public StoreWriteWaits Waits()
+    {
+        // Under the gate, so an entry that leaves meanwhile is counted once: open or closed, never both.
+        lock (_spentGate)
+            return Volatile.Read(ref _entries).Aggregate(_spent, (sum, entry) => sum + entry.Spent());
+    }
+
     /// <summary>One stay of the write in one lane.</summary>
     internal sealed class Entry(StoreWritePlace place, SerialWriteLane lane)
     {
         private int _running;
+        // The stopwatch reading at which each phase began; 0 while it has not. Every phase is entered at
+        // most once, in this order, so a phase lasts until the next one that began.
+        private readonly long _queuedAt = Stopwatch.GetTimestamp();
+        private long _slotWaitAt;
+        private long _startedAt;
+        private long _returnedAt;
+
+        /// <summary>The write's turn has come; it now waits for a slot of the write budget.</summary>
+        public void AwaitSlot() => Interlocked.CompareExchange(ref _slotWaitAt, Stopwatch.GetTimestamp(), 0);
+
+        /// <summary>The store has answered (or failed); what follows is the caller's own work on that answer.</summary>
+        public void Returned()
+        {
+            if (IsRunning)
+                Interlocked.CompareExchange(ref _returnedAt, Stopwatch.GetTimestamp(), 0);
+        }
+
+        /// <summary>What this stay has spent per phase until now.</summary>
+        public StoreWriteWaits Spent()
+        {
+            // Read last phase first: one that begins between two reads is then missing as a whole,
+            // never present without the phase before it.
+            var returned = Interlocked.Read(ref _returnedAt);
+            var started = Interlocked.Read(ref _startedAt);
+            var slotWait = Interlocked.Read(ref _slotWaitAt);
+            var now = Stopwatch.GetTimestamp();
+            return new StoreWriteWaits(
+                Between(_queuedAt, slotWait, started, returned, now),
+                Between(slotWait, started, returned, now),
+                Between(started, returned, now),
+                Between(returned, now));
+
+            static TimeSpan Between(long from, params ReadOnlySpan<long> ends)
+            {
+                if (from == 0)
+                    return TimeSpan.Zero;
+                foreach (var end in ends)
+                    if (end != 0)
+                        return Stopwatch.GetElapsedTime(from, end);
+                return TimeSpan.Zero;
+            }
+        }
 
         public SerialWriteLane Lane => lane;
 
@@ -76,6 +134,7 @@ public sealed class StoreWritePlace
         /// <summary>The write has its slot and runs on the store.</summary>
         public void Start()
         {
+            Interlocked.CompareExchange(ref _startedAt, Stopwatch.GetTimestamp(), 0);
             Volatile.Write(ref _running, 1);
             Interlocked.Increment(ref place._transitions);
         }
@@ -83,7 +142,11 @@ public sealed class StoreWritePlace
         /// <summary>The write's turn is over.</summary>
         public void Leave()
         {
-            ImmutableInterlocked.Update(ref place._entries, entries => entries.Remove(this));
+            lock (place._spentGate)
+            {
+                if (ImmutableInterlocked.Update(ref place._entries, entries => entries.Remove(this)))
+                    place._spent += Spent();
+            }
             Interlocked.Increment(ref place._transitions);
         }
     }
@@ -118,4 +181,27 @@ public sealed class StoreWritePlace
             => !now.Running
                && previous.Positions.Any(was => ReferenceEquals(was.Entry, now.Entry) && was.Mark != now.Mark);
     }
+}
+
+/// <summary>
+/// Where one store write spent its time (MeshWeaver#9572): a slow save names the wait it sat in, so a
+/// store that is slow, a queue in front of it and work done on its answer are not mistaken for each other.
+/// </summary>
+/// <param name="Lane">Behind other writes of the same subtree, in its <see cref="SerialWriteLane"/>.</param>
+/// <param name="Slot">At its turn, waiting for a slot of the process-wide write budget.</param>
+/// <param name="Store">With its slot, in the store: whatever the backend's write does, telling the
+/// in-process change subscribers included.</param>
+/// <param name="After">After the store answered: the caller's own work on that answer, which runs while the
+/// write still holds its lane.</param>
+public readonly record struct StoreWriteWaits(TimeSpan Lane, TimeSpan Slot, TimeSpan Store, TimeSpan After)
+{
+    /// <summary>All the time accounted for.</summary>
+    public TimeSpan Total => Lane + Slot + Store + After;
+
+    /// <summary>Adds the time of two stays.</summary>
+    /// <param name="a">One stay.</param>
+    /// <param name="b">The other.</param>
+    /// <returns>The sum per place.</returns>
+    public static StoreWriteWaits operator +(StoreWriteWaits a, StoreWriteWaits b)
+        => new(a.Lane + b.Lane, a.Slot + b.Slot, a.Store + b.Store, a.After + b.After);
 }

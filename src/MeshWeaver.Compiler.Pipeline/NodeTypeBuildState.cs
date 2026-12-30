@@ -355,7 +355,18 @@ public static class NodeTypeBuildState
             var requestedBy = pendingNode.ContentAs<NodeTypeDefinition>(issuing.JsonSerializerOptions)?.RequestedReleaseBy;
             var accessService = issuing.ServiceProvider.GetService<AccessService>();
 
-            // OBSERVED create: report the path only once the create response lands.
+            // OBSERVED create: report the path only once the row is COMMITTED.
+            //
+            // 🚨 The commit, not the create's reply (#10475). The reply is posted only after every
+            // post-creation step has finished, so a release that was in the store within
+            // milliseconds was reported after ten seconds as one that did not land. A Release's
+            // create contract ends at the row (no handler that may roll it back applies to it),
+            // which is what CreateNodeAnsweredOnCommit requires. A refusal before the commit still
+            // arrives as the create's error. For a re-cut at the same id, the first attempt's late
+            // commit answers too: the id names the same bytes.
+            //
+            // The answer is taken OFF the announcing thread: the feed calls its subscribers inside
+            // the store's write turn, and the whole settle runs in this observable's OnNext.
             // Bounded — a hung owner must never block the compile's terminal write; on
             // timeout/fault the outcome carries no path (and, since #5057, the REASON), so
             // the parent never advertises a phantom Release path (mirrors RunCompile's
@@ -369,7 +380,8 @@ public static class NodeTypeBuildState
                                 Name = requestedBy
                             })
                             : System.Reactive.Disposables.Disposable.Empty,
-                        _ => meshService.CreateNode(node).Take(1))
+                        _ => meshService.CreateNodeAnsweredOnCommit(issuing.ServiceProvider, node))
+                    .ObserveOn(TaskPoolScheduler.Default)
                     .Select(_ => System.Reactive.Unit.Default),
                 releasePath, scheduler: null, logger,
                 // The survivor's mesh-scoped pool registry, so an expiry can say whether the create
