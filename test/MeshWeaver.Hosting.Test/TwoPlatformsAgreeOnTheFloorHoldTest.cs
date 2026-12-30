@@ -50,7 +50,9 @@ public class TwoPlatformsAgreeOnTheFloorHoldTest(ITestOutputHelper output)
     {
         public string Hash { get; set; } = HashOf(Installed);
 
-        public IObservable<bool> IsTracked(string partition) => Observable.Return(true);
+        public bool Tracked { get; set; } = true;
+
+        public IObservable<bool> IsTracked(string partition) => Observable.Return(Tracked);
 
         public IObservable<SyncedModuleVersions> SyncedModules(string partition) =>
             Observable.Return(SyncedModuleVersions.Of([new KeyValuePair<string, string>(partition, Hash)]));
@@ -229,6 +231,76 @@ public class TwoPlatformsAgreeOnTheFloorHoldTest(ITestOutputHelper output)
         Assert.Null(rolled.Record.HeldUpdateDispatchedAt);
         Assert.Equal(theSyncLandedIt ? HashOf(Newer) : HashOf(Installed), rolled.Record.ModuleVersion);
         Assert.Equal(theSyncLandedIt, rolled.Record.HeldUpdate is null);
+        Assert.Single(inbox.Tickets);
+    }
+
+    /// <summary>
+    /// The roll reaches the floor while a process on the older platform still runs: the newer one ends the floor
+    /// hold, by a sync hold or by a reminder, and the older one leaves that decision alone.
+    /// </summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task WhileTheRollMeetsTheFloor_TheOlderPlatformDoesNotStateItAgain(bool syncOwned, bool theOlderPassedFirst)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = $"Rolling{(syncOwned ? "Synced" : "Reminded")}{(theOlderPassedFirst ? "OldFirst" : "NewFirst")}";
+        landed.Tracked = syncOwned;
+        await Install(id, ct);
+        if (!syncOwned)
+            await Write(id, r => r with { UpdatePolicy = PackageUpdatePolicy.Notify, AutoUpdate = false }, ct);
+        var candidate = Listed(id, Newer, Floor);
+        if (theOlderPassedFirst)
+            await Pass(OldPlatform, candidate, ct);
+        var before = await Stored(id, ct);
+
+        var met = await Pass(Floor, candidate, ct);
+        Assert.Equal(syncOwned, met.Record.HeldUpdate?.Contains("is kept by its sync source") == true);
+        // The hold gives way to the next one in ONE write; the other is the marker that the reminder was told.
+        if (syncOwned)
+            Assert.Equal(before.Version + 2, met.Version);
+        // A reminder that met no floor hold leaves nothing for the older process to read: it states its hold
+        // once, and the newer one ends it once.
+        var settled = met;
+        if (!syncOwned && !theOlderPassedFirst)
+        {
+            await Pass(OldPlatform, candidate, ct);
+            settled = await Pass(Floor, candidate, ct);
+        }
+
+        for (var round = 0; round < 3; round++)
+        {
+            await Pass(OldPlatform, candidate, ct);
+            await Pass(Floor, candidate, ct);
+        }
+
+        var after = await Stored(id, ct);
+        Assert.Equal(settled.Version, after.Version);
+        Assert.Equal(settled.Record.HeldUpdate, after.Record.HeldUpdate);
+        Assert.Equal(settled.Record.HeldSince, after.Record.HeldSince);
+        Assert.Equal(syncOwned && !theOlderPassedFirst ? 0 : 1, inbox.Tickets.Count);
+    }
+
+    /// <summary>The instance went back to the older platform for good, or the floor was raised: the hold is stated.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AMetFloor_DoesNotSilenceARollBackOrARaisedFloor(bool rolledBack)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = rolledBack ? "WentBack" : "Raised";
+        const string raised = "4.0.17400";
+        await Install(id, ct);
+        var met = await Pass(Floor, Listed(id, Newer, Floor), ct);
+        Assert.Equal($"{Newer} needs platform ≥ {Floor}", met.Record.FloorMet);
+        if (rolledBack)
+            await Write(id, r => r with { FloorMetAt = DateTimeOffset.UtcNow.AddHours(-25) }, ct);
+
+        var held = await Pass(OldPlatform, Listed(id, Newer, rolledBack ? Floor : raised), ct);
+
+        Assert.StartsWith($"held: {Newer} needs platform ≥ {(rolledBack ? Floor : raised)}", held.Record.HeldUpdate);
         Assert.Single(inbox.Tickets);
     }
 

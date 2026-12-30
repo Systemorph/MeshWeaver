@@ -487,12 +487,15 @@ internal static class PackageUpdateReconciler
         // the lane that stamped it and keeps its since-when (review on MeshWeaver#6065).
         // …and only by the pass whose listing it is: this candidate's met floor says nothing about the
         // newer version another pass holds.
-        var proceed = PackagePlatformFloorGate.IsFloorHold(record.HeldUpdate)
-                      && !PackageHoldAuthority.AnotherPassHolds(record, pkg, pass)
-            ? ClearFloorHold(hub, accessService, recordPath, record, logger)
-            : Observable.Return(record);
-        return proceed.SelectMany(current => DecidePolicy(
-            hub, meshService, accessService, source, sourceRef, pkg, current, recordPath, provenance, logger, pass));
+        // 🚨 …and in ONE write with whatever replaces it (MeshWeaver#10317). While the instance rolls, a
+        // process on the older platform reads the same record: between a clear and the sync hold that
+        // followed it, that process found no note, stated the floor hold again and sent a second ticket.
+        // So the policy half ends the note where it takes a decision that leaves none.
+        var floorHoldEnded = PackagePlatformFloorGate.IsFloorHold(record.HeldUpdate)
+                             && !PackageHoldAuthority.AnotherPassHolds(record, pkg, pass);
+        return DecidePolicy(
+            hub, meshService, accessService, source, sourceRef, pkg, record, recordPath, provenance, logger, pass,
+            floorHoldEnded);
     }
 
     /// <summary>The policy half of <see cref="Decide"/> — reached only once the floor is met.</summary>
@@ -507,7 +510,8 @@ internal static class PackageUpdateReconciler
         string recordPath,
         string provenance,
         ILogger? logger,
-        string pass)
+        string pass,
+        bool floorHoldEnded)
     {
         var delta = DescribeDelta(pkg, record);
         var detail = Describe(delta);
@@ -533,13 +537,21 @@ internal static class PackageUpdateReconciler
                     ? LeaveTheHold(hub, accessService, recordPath, pkg, record, logger)
                     : PackageDependencyFloorGate.RecordHold(hub, pkg, record, unmet, logger, pass));
 
+        // The met floor hold ends here for every decision that leaves no note of its own. A dependency or sync
+        // hold replaces it, and an install's record stamp drops it, each in its own single write.
+        IObservable<Unit> WithoutTheMetFloorHold(Func<PackageManifest, IObservable<Unit>> proceed) =>
+            (floorHoldEnded
+                ? ClearFloorHold(hub, accessService, recordPath, pkg, record, logger)
+                : Observable.Return(record)).SelectMany(proceed);
+
         // 🚨 MeshWeaver#10317 — a different content hash does not say which way it differs. A starting process
         // installs the configured ref's tip, and moments later its build watcher replays the last RECORDED
         // green build, an earlier commit: this lane then "updated" the package back to the release before,
         // and the safety net re-reads that same build, so nothing here moved it forward until the next one.
         IObservable<Unit> UnlessItGoesBack(Func<PackageManifest, IObservable<Unit>> proceed) =>
             GoesBack(hub, record, pkg, pass)
-                ? SkipOlder(hub, accessService, recordPath, pkg, record, sourceRef, pass, logger)
+                ? WithoutTheMetFloorHold(noted =>
+                    SkipOlder(hub, accessService, recordPath, pkg, noted, sourceRef, pass, logger))
                 : UnlessADependencyHolds(proceed);
 
         // The PACKAGE's own policy decides — never the platform's image policy (Admin/UpdatePolicy),
@@ -566,7 +578,10 @@ internal static class PackageUpdateReconciler
                         hub, accessService, sourceRef, pkg, recordPath, pass, logger,
                         () => Apply(
                             hub, meshService, accessService, source, sourceRef, pkg, current,
-                            recordPath, provenance, delta, logger)))
+                            recordPath, provenance, delta, logger))
+                        // The install's stamp ended the note. One that is still there belongs to an install
+                        // that did not happen, and its floor is met.
+                        .SelectMany(_ => WithoutTheMetFloorHold(_ => Observable.Return(Unit.Default))))
                     // 🚨 Sync-owned — but has the sync ALREADY landed this very content? Then there
                     // is nothing to write and no second writer: the record adopts the candidate and
                     // the module lane (RegistryUpdateReconciler.AdoptOne) lands its code in the same
@@ -583,9 +598,9 @@ internal static class PackageUpdateReconciler
                                 : PackageHoldAuthority.MayHold(record, pkg, pass)
                                     ? HoldForSync(hub, meshService, accessService, recordPath, pkg, record,
                                         ownership, synced, name, detail, delta, provenance, logger, pass)
-                                    : LeaveTheHold(hub, accessService, recordPath, pkg, record, logger))
-                        : Notify(
-                        hub, meshService, accessService, recordPath, pkg, record, SyncOwnedPartitionKind,
+                                    : WithoutTheMetFloorHold(noted => LeaveTheHold(hub, accessService, recordPath, pkg, noted, logger)))
+                        : WithoutTheMetFloorHold(noted => Notify(
+                        hub, meshService, accessService, recordPath, pkg, noted, SyncOwnedPartitionKind,
                         LocalizableText.Keyed(
                             $"Update held: {name}",
                             "notification.packageUpdate.held.title", ("name", name)),
@@ -597,8 +612,8 @@ internal static class PackageUpdateReconciler
                             BodyKey("held", delta),
                             ("name", name), ("changed", delta?.Changed), ("removed", delta?.Removed),
                             ("because", ownership.Because), ("provenance", provenance)),
-                        logger)),
-            PackageUpdatePolicy.Notify => UnlessItGoesBack(current => Notify(
+                        logger))),
+            PackageUpdatePolicy.Notify => UnlessItGoesBack(_ => WithoutTheMetFloorHold(current => Notify(
                 hub, meshService, accessService, recordPath, pkg, current, UpdateAvailableKind,
                 LocalizableText.Keyed(
                     $"Update available: {name}",
@@ -608,10 +623,10 @@ internal static class PackageUpdateReconciler
                     BodyKey("available", delta),
                     ("name", name), ("changed", delta?.Changed), ("removed", delta?.Removed),
                     ("provenance", provenance)),
-                logger)),
+                logger))),
             // Pinned: the update exists, the log says so, and nothing else moves — no notification
             // either, because the administrator chose not to be reminded.
-            _ => Observable.Return(Unit.Default),
+            _ => WithoutTheMetFloorHold(_ => Observable.Return(Unit.Default)),
         };
     }
 
@@ -621,7 +636,8 @@ internal static class PackageUpdateReconciler
     /// written costs one stale line, never the update itself.
     /// </summary>
     private static IObservable<PackageManifest> ClearFloorHold(
-        IMessageHub hub, AccessService accessService, string recordPath, PackageManifest record, ILogger? logger)
+        IMessageHub hub, AccessService accessService, string recordPath, PackageManifest pkg, PackageManifest record,
+        ILogger? logger)
     {
         logger?.LogInformation(
             "Package update: {Id} — the platform now satisfies the floor that held it ({Held}); the hold "
@@ -629,7 +645,10 @@ internal static class PackageUpdateReconciler
         var cleared = PackageHoldAuthority.WithoutHold(record);
         // RunAsSystem, never Observable.Using (#1790): the install-records partition is System-owned.
         return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
-                .Update<PackageManifest>(PackageHoldAuthority.WithoutHold))
+                // Only the note that was judged met: one stated since this pass read the record stays.
+                .Update<PackageManifest>(current => string.Equals(current.HeldUpdate, record.HeldUpdate, StringComparison.Ordinal)
+                    ? PackagePlatformFloorGate.WithFloorMet(PackageHoldAuthority.WithoutHold(current), pkg, DateTimeOffset.UtcNow)
+                    : current))
             .Take(1)
             .Select(_ => cleared)
             .DefaultIfEmpty(cleared)
@@ -700,6 +719,8 @@ internal static class PackageUpdateReconciler
             HeldSince = null,
             HeldFrom = null,
             OlderListingSkipped = null,
+            FloorMet = null,
+            FloorMetAt = null,
         };
 
     /// <summary>Whether <paramref name="record"/> already states the requirements the candidate at
@@ -865,6 +886,12 @@ internal static class PackageUpdateReconciler
         string pass)
     {
         var sentence = SyncHoldSentence(pkg, synced, ownership.Partition);
+        PackageManifest Stated(PackageManifest r) => r with
+        {
+            HeldUpdate = sentence,
+            HeldSince = r.HeldSince ?? DateTimeOffset.UtcNow,
+            HeldFrom = pass,
+        };
         var stamp = string.Equals(record.HeldUpdate, sentence, StringComparison.Ordinal)
             ? Observable.Return(Unit.Default)
             : accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
@@ -873,12 +900,12 @@ internal static class PackageUpdateReconciler
                     .Update<PackageManifest>(current => PackageDependencyFloorGate.Moved(current, record)
                                                         || !PackageHoldAuthority.MayHold(current, pkg, pass)
                         ? current
-                        : current with
-                        {
-                            HeldUpdate = sentence,
-                            HeldSince = current.HeldSince ?? DateTimeOffset.UtcNow,
-                            HeldFrom = pass,
-                        }))
+                        : Stated(PackagePlatformFloorGate.WithFloorMet(
+                            // A met floor hold gives way in this same write, with its ticket and its since-when.
+                            PackagePlatformFloorGate.IsFloorHold(current.HeldUpdate)
+                                ? PackageHoldAuthority.WithoutHold(current)
+                                : current,
+                            pkg, DateTimeOffset.UtcNow))))
                 .Take(1)
                 .Select(_ => Unit.Default)
                 .DefaultIfEmpty(Unit.Default)
