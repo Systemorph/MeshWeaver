@@ -79,8 +79,17 @@ a lift another replica already wrote is not stamped twice.
 
 ## Where it is enforced
 
-All four seams read the **same** live register (`AccountLocks.ObserveAll`, one shared, Admin-anchored
-read per process), so they never disagree about who is locked.
+Every seam follows the **same** register, the records under `Admin/_AccountLock`, live. They follow it
+through two reads: the query boundary and the portal's admission through the standing read of
+`AccountLockCatalog`, every other seam through the shared `AccountLocks.ObserveAll`. The two reads take
+a change in within moments of each other, in no promised order.
+
+🚨 **After an unlock, wait for the listing, not for the first answer.** When the boundary takes the unlock
+in first, the provider it re-opens is still decided by a fold that says *locked*, so its `Initial` is
+empty. The fold's own commit then makes the open query decide its rows again, and they arrive as `Added`
+on the same subscription. That is fail-closed. A consumer, or a test, that looks for rows in the
+`Initial` alone gets a result that depends on what the mesh did before. Fold the frames instead, as
+`AccountLockoutTest` does (#10464).
 
 | Seam | What a locked person gets |
 |---|---|
