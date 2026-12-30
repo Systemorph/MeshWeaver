@@ -10238,7 +10238,8 @@ public static class MeshExtensions
             // to `Exists`), whose implementations are free to complete empty — the routing proxy's
             // is a request/response `Observe(...).Take(1)`, which is empty the moment the partition
             // hub answers nothing.
-            DetachedReplyOutcome.Of(NodeTypeResolution.Resolve(hub, node.NodeType))
+            DetachedReplyOutcome.Of(NodeTypeResolution.ResolveWithShippedTypes(
+                    hub, node, inboundRequest.ShippedNodeTypes, inboundCtx))
                 .Subscribe(
                     outcome =>
                     {
