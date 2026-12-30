@@ -360,6 +360,21 @@ consecutive daily runs of one repository: 13 packages kept their version, and 12
 different main assembly under the same framework identity. A rule that refuses "same version,
 different content" would have refused those releases.
 
+**What the bundle records instead.** A change in core's module builder moves no package version. So
+the pack lane writes one sha256 into every bundle's `meshweaver/manifest.json`, as `builderInputs`
+(`.github/scripts/module-builder-inputs.py`; read as `BundleReader.Manifest.BuilderInputs`). It covers
+the builder's and packer's source directories in the platform checkout, the lane's recipe version and
+the paths the repository declares above. Two bundles of one version with different values were built by
+different builders.
+
+- It is a record. Nothing lands, refuses or updates on it, and a consumer keeps the bundle it holds.
+- Absent means "not recorded": the bundle was packed by a platform older than the field. The pack step
+  says so in a notice.
+- Equal values do not promise equal bytes. The platform image is stated by `frameworkMvid`, and the
+  .NET SDK a build extension is published with is not covered.
+- Different values do not prove different bytes. Whole directories are hashed, and the bundle tester
+  shares one with the builder.
+
 ## 🚨 Version strictness — what a platform roll ADOPTS (`Modules:VersionStrictness`)
 
 > Maintainer directive, 2026-09-08: *"typically it should accept newer platform versions, especially
