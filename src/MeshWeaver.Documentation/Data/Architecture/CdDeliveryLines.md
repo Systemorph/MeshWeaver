@@ -66,7 +66,7 @@ lines' trees diverge, that copy must never decide anything about another line's 
 | where | what changed |
 |---|---|
 | `gate` | resolves `commits/<line>` and walks its first parents (`cd-target.py`), finds the newest published set of the line's major, the line's Plugins branch, and its satellite branch. The `line` outputs pass through as `needs.gate.outputs.*` |
-| `promote` phase B | moves `<label>` on the set's repositories. `latest` moves only for the `movesLatest` line. The never-backwards check ignores the run numbers of the OTHER lines' CD runs, because every line's sets share one run counter |
+| `promote` phase B | moves `<label>` on the set's repositories. `latest` moves only for the `movesLatest` line. Forward only, by commit order, among the sets of the line's own major. Two CD runs can overlap, so a run that wrote looks again afterwards and puts a newer set back if its own older build got in (once all its images are verified in every registry); there is no lock, because GitHub would cancel a waiting promotion (#10494) |
 | `control-first` | moves `memex-control:<label>`, forward only within the major. `control-promote` writes only the commit's own tag: two CD runs overlap, and nothing serializes that job (#10485) |
 | `verify-images` | `check-image-set.sh --line-label <label> --moves-latest <bool>`. Both are required with `--pointers` |
 | the satellite-compat baseline | the set `mw-plugin-test:<label>` names, looked up among every tag (the listing the `relevance` step has just made), never among the newest N |

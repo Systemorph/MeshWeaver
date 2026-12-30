@@ -1573,7 +1573,7 @@ public partial class MeshOperations
         // containing every match for this query in one batch — no async enumeration,
         // no FromAsync bridge. ONE row past the limit is asked for, so `truncated` is a
         // measurement ("a further match exists") rather than "the page happened to be full".
-        return mesh.Query<MeshNode>(new MeshQueryRequest { Query = fullQuery, Limit = limit + 1, ReportPartialReads = true })
+        return mesh.Query<MeshNode>(new MeshQueryRequest { Query = fullQuery, Limit = limit + 1, ReportPartialReads = true, TolerateTypos = true })
             .Take(1)
             .Select(change =>
             {
@@ -1591,7 +1591,8 @@ public partial class MeshOperations
                 // Rows the merge left out of the frame used up places under the store's limit, so they
                 // count here: without them one pair of paths differing only in case made a cut answer say
                 // it was whole, and instance sync deletes on that word.
-                var truncated = change.Items.Count + change.OmittedRows > limit;
+                // Near matches are cut like any answer, but nothing matching was cut.
+                var truncated = !change.Approximate && change.Items.Count + change.OmittedRows > limit;
                 // The denominator: what the provider says it READ FROM wins (it is post-narrowing);
                 // what the query NAMED is the fallback; a declared fan-out with no report is
                 // explicitly null — unknown, never "all".
@@ -1602,7 +1603,9 @@ public partial class MeshOperations
                 var partial = change.PartiallyReadPartitions;
                 var payload = new JsonObject
                 {
-                    ["count"] = list.Count,
+                    // 🚨 Near matches are never counted and never in `results`: a caller reads count 0 as "there is
+                    // none" and may create on it, or read a row as "contains these words" (Plugins#7187).
+                    ["count"] = change.Approximate ? 0 : list.Count,
                     ["limit"] = limit,
                     ["truncated"] = truncated,
                     ["coverage"] = new JsonObject
@@ -1614,8 +1617,17 @@ public partial class MeshOperations
                         // e.g. a free-text search answered lexically because the embedding was late.
                         ["degraded"] = ToJsonArray(change.Degradations is { Count: > 0 } d ? d : null),
                     },
-                    ["results"] = JsonSerializer.SerializeToNode(list, hub.JsonSerializerOptions) ?? new JsonArray(),
+                    ["results"] = JsonSerializer.SerializeToNode(
+                        change.Approximate ? [] : list, hub.JsonSerializerOptions) ?? new JsonArray(),
                 };
+                if (change.Approximate)
+                {
+                    payload["approximate"] = JsonSerializer.SerializeToNode(list, hub.JsonSerializerOptions);
+                    payload["approximateHint"] =
+                        "Nothing contains the words as typed. The rows in 'approximate' contain them only with a typing "
+                        + "mistake corrected: use them to fix the spelling and search again, never as proof that what was "
+                        + "searched for exists.";
+                }
                 if (truncated)
                     payload["hint"] =
                         "Result set hit the limit — there may be more matches. Narrow the query (namespace:/nodeType:/name:) or raise the limit (max 200): the smaller of the 'limit' parameter and a limit:N in the query applies.";

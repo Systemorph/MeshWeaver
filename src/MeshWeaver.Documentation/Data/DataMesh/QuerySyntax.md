@@ -129,6 +129,17 @@ contains no quote character of the same kind, which still ends the value. Both e
 in-memory evaluator and the SQL backends, compare a quoted value literally; the shared
 `NegationCorpus` pins it for both (#6634).
 
+### Free text: near matches are asked for, and marked
+
+An empty answer means nothing holds the words. Create-if-missing, duplicate checks and link resolution act on that, so a
+row that holds a word only with a typing mistake (`recycel` for `recycle`) is never returned unasked. A caller that shows
+the rows to a person sets `MeshQueryRequest.TolerateTypos`; a provider that supports it may then answer an otherwise empty
+free-text search with near matches, and the frame says so in `QueryResultChange.Approximate`. Near matches are never mixed
+with matches of another provider.
+
+The `search` tool asks for them and keeps them apart: `count` stays `0` and `results` stays empty, the rows are in
+`approximate`, and `approximateHint` says what they are.
+
 ### Free text: a quote opens a phrase only when it closes
 
 In free text, a quote at the start of a term opens a phrase that runs to the matching quote:
