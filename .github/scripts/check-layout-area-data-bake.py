@@ -73,6 +73,7 @@ platform at its scripts-ref and runs it against the caller's tree.
 from __future__ import annotations
 
 import argparse
+import functools
 import io
 import json
 import os
@@ -114,6 +115,10 @@ KEYWORDS = {"if", "for", "foreach", "while", "switch", "catch", "using", "lock",
             "typeof", "when", "select", "sizeof", "default", "base", "this", "static"}
 
 
+# Every comment and literal starts at one of these; at any other character `mask` has nothing to do.
+_PROSE_START = re.compile(r"""[/"$@']""")
+
+
 def mask(text: str) -> str:
     """Blank comments and string/char literal CONTENTS (newlines kept), so text is never code."""
     out = list(text)
@@ -124,7 +129,8 @@ def mask(text: str) -> str:
             if out[k] != "\n":
                 out[k] = " "
 
-    while i < n:
+    while start := _PROSE_START.search(text, i):
+        i = start.start()
         c = text[i]
         if text.startswith("//", i):
             j = text.find("\n", i)
@@ -269,6 +275,8 @@ def _enclosing_name(code: str, position: int) -> str:
     return best or "?"
 
 
+# Cached by content: on a pull request the base tree is scanned too, and nearly every file is the same there.
+@functools.lru_cache(maxsize=None)
 def units_in_code(text: str) -> list[str]:
     """The names of the bake units in a C# text (lambdas as `lambda@Enclosing`)."""
     code = mask(text)
