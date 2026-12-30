@@ -97,6 +97,15 @@ container environment variable, next to the module that registers its types.
    maps to no installed file, so the pass derives it from the record
    (`PackageInstaller.SynthesizedNodeTypePathOf`) rather than from the declared files (#6751).
 
+   **A root typed by the package's own type** (`Store` is typed `Store/Catalog`) installs on a fresh
+   host too (#9830). It is created as a `Space`, which runs every check a new partition root meets, and
+   is then given its real type, as on an open mesh. That second write carries the package's own type
+   row (`CreateOrUpdateNodeRequest.ShippedNodeTypes`), and the type check counts it as existing. The
+   check is not skipped, and it believes the list only from System, only on a closed host, only for a
+   partition root, and only for a type row at exactly the path the root names. From any other sender the
+   list has no effect. A type of ANOTHER package, or one nobody declares, stays refused, on the root
+   and on every instance, and the default-install lane holds that package.
+
    Three consequences of a row being absent, each handled where it bites. **Paths:** the removal
    reads candidates through the install's OWN file→node mapping (`PackageInstaller.InstalledNodePathOf`):
    a content or code package strips its `SourceFolder` and rebases under its target, so
