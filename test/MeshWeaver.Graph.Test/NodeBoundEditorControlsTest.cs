@@ -125,6 +125,29 @@ public class NodeBoundEditorControlsTest(ITestOutputHelper output) : MonolithMes
         FieldOf(node, "other").Should().Be("untouched", "a per-field write never clobbers a field it did not edit");
     }
 
+    /// <summary>
+    /// A click that follows an edit waits for that edit (MeshWeaver.Plugins#8734), so the write has to say when
+    /// the node has taken it — and that it has not, when it failed.
+    /// </summary>
+    [Fact]
+    public async Task ASavedField_AnswersOnceTheNodeHasIt_AndAFailedOneIsAnError()
+    {
+        var path = await SeedNode("""{"instructions":"before","other":"untouched"}""");
+
+        var saved = await MeshNodeBindingExtensions
+            .Save(Mesh, NullLogger.Instance, path, bindContent: true, subPath: null, new JsonPointerReference("instructions"), "typed")
+            .Should().Within(TestTimeouts.Convergence).Emit("the node took the write");
+        FieldOf(saved, "instructions").Should().Be("typed");
+        FieldOf(saved, "other").Should().Be("untouched");
+
+        var failure = await MeshNodeBindingExtensions
+            .Save(Mesh, NullLogger.Instance, path, bindContent: true, subPath: null, new JsonPointerReference("instructions/below"), "typed")
+            .Select(_ => (Exception?)null)
+            .Catch((Exception ex) => Observable.Return<Exception?>(ex))
+            .Should().Within(TestTimeouts.Convergence).Emit("a write that cannot land ends");
+        failure.Should().NotBeNull("a text has no field below it: the caller must hear that nothing was saved");
+    }
+
     [Fact]
     public async Task ADiffEditorBoundToTwoNodeFields_RendersBothPanes_AndFollowsAChange()
     {
