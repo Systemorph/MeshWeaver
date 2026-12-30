@@ -213,6 +213,8 @@ When rule 1 or 2b holds a Space that is one module, the same import now looks fo
 - **The record** names the landed commit as the baseline. The verdict about the newest commit stays as
   well (`LastAttemptedCommitSha`, `LastAttemptDeclinedUnder`), so the triggers don't read it again until
   its condition changes.
+- **When the search got no answer, or the older commit's import did not finish**, `LastSyncNote` says so.
+  `LastAttemptDeclinedUnder` stays empty then, so the next pass tries again.
 
 What it leaves as it was: a package with a **compiled module** still waits. The registry serves only a
 module's newest version, so its sources would run ahead of the module. A Space that carries several

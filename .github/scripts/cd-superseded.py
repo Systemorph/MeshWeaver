@@ -4,6 +4,7 @@
     python3 .github/scripts/cd-superseded.py --newest-set --repository mw-plugin-test --major 4
     python3 .github/scripts/cd-superseded.py --target SHA --newest SHA --compare compare.json
     python3 .github/scripts/cd-superseded.py --admit --target SHA --run-number N --repository R --major 4
+    python3 .github/scripts/cd-superseded.py --holder --target SHA --version V --staging TAG --repository R --major 4
     python3 .github/scripts/cd-superseded.py --self-test
 
 WHY
@@ -27,8 +28,8 @@ It is not enough that the target is not OLDER (MeshWeaver#10114). 4.0.16659 was 
 head and 4.0.16663 from main's state before that merge: neither contains the other, so the higher
 number lacked a change the lower one had. A set must contain the newest one below it.
 
-THREE QUESTIONS
----------------
+FOUR QUESTIONS
+--------------
 `--newest-set` (the gate): which set is the newest of this LINE? The highest set number of the line's
 major in the repository's tags, with the commit its image carries. Every line writes the same
 repositories, so "the newest commit tag" may be another line's. Prints `newest_short=`.
@@ -41,6 +42,13 @@ compare is `superseded=false` and says which. Prints `relation=` and `superseded
 `--admit` (right before the tags are written): the same rule against the newest ADMIT_AGAINST sets
 numbered below this run, because another lane can publish while this one builds. FAIL-CLOSED: here an
 unreadable registry or compare is a refusal (exit 1). A later run delivers; nothing wrong goes out.
+
+`--holder` (`promote` phase B, before AND after it moves the floating tags, #10494): which set do the
+line's floating tags belong to, this run's or one promoted meanwhile? The one whose commit contains the
+other's; the number decides between two builds of one commit and where commits give no order. Prints
+`holder_version=` and `holder_staging=` (the tag its images carry in every repository). FAIL-CLOSED too.
+It reads the most recently written tags only: a complete listing takes over a minute, and a set that is
+being promoted at the same time has just written its version tag.
 """
 from __future__ import annotations
 
@@ -63,6 +71,7 @@ import az_read  # noqa: E402
 import ghrest  # noqa: E402
 
 ADMIT_AGAINST = 3
+HOLDER_WINDOW = 200
 COMMIT_TAG = re.compile(r"^(?:staging-)?([0-9a-f]{7})(?:-\d+)?$")
 
 
@@ -132,6 +141,39 @@ def admit(target: str, number: int, sets: list[tuple[int, str, str]],
                      f"already published (compare: {compare.get('status')}). Every consumer takes the highest number and would "
                      f"lose that set's change. Nothing was tagged; the next run delivers a commit that contains both.")
     return allowed, lines or [f"the line has no published set below {number}"]
+
+
+def holder(target: str, version: str, staging: str, manifests: list[dict], major: str,
+           compare_of: Callable[[str, str], dict]) -> tuple[str, str, list[str]]:
+    """(version, staging tag, why) of the set the line's floating tags belong to. Pure.
+
+    The staging tag is empty when the set's image does not carry exactly one."""
+    number = PV.ordinal(version)
+    if number is None or PV.line_of(version) != str(major):
+        raise ValueError(f"this run's own version {version!r} is no set of line {major}.x")
+    sets = sets_of_line(manifests, major)
+    if not sets:
+        raise ValueError(f"the listing names no set of line {major}.x, not even this run's own")
+    others = [s for s in sets if s[0] > number][:ADMIT_AGAINST] + [s for s in sets if s[0] < number][:ADMIT_AGAINST]
+    best, lines = (number, version, target), []
+    for other in others:
+        by_number = other[0] > best[0]
+        if not other[2]:
+            newer, why = by_number, "its tags do not name exactly one commit, so the number decides"
+        elif best[2].startswith(other[2]) or other[2].startswith(best[2]):
+            newer, why = by_number, "the same commit, so the number decides"
+        else:
+            status = compare_of(best[2], other[2]).get("status")
+            if status not in ("ahead", "behind", "diverged"):
+                raise ValueError(f"the compare {best[2][:7]}...{other[2]} answered {status!r}")
+            newer, why = by_number if status == "diverged" else status == "ahead", f"compare: {status}"
+        lines.append(f"{other[1]} ({other[2] or '?'}) is {'newer' if newer else 'not newer'} than {best[1]} ({best[2][:7]}): {why}")
+        if newer:
+            best = other
+    if best[1] == version:
+        return version, staging, lines
+    tags = {t for row in manifests if best[1] in row["tags"] for t in row["tags"] if t.startswith("staging-")}
+    return best[1], tags.pop() if len(tags) == 1 else "", lines
 
 
 def classify(target: str, newest: str, compare: dict | None) -> tuple[bool, str]:
@@ -282,6 +324,42 @@ def self_test() -> int:
     check("the first set of a line is admitted", ask("e4e19a3", 16663, []), True)
     check("a re-run of the same number is not judged against itself", ask("e4e19a3", 16663, both[:1]), True)
     check("a set with a HIGHER number does not hold a lower one back", ask("bef7788", 16659, both), True)
+
+    # --holder (#10494): c1 → c2 → c3 is the line; x left it at c1.
+    order = {"c100000": 1, "c200000": 2, "c300000": 3}
+
+    def ordered(base: str, head: str) -> dict:
+        if "d000000" in (base, head):
+            return {"status": "diverged"}
+        return {"status": "ahead" if order[head[:7]] > order[base[:7]] else "behind"}
+
+    def held(version: str, commit: str, *others: dict) -> tuple[str, str]:
+        own = row(version, f"staging-{commit}-1", commit)
+        return holder(commit + "0" * 33, version, f"staging-{commit}-1", [own, *others], "4", ordered)[:2]
+    c1, c3 = row("4.0.101", "staging-c100000-7"), row("4.0.103", "staging-c300000-9")
+    mine = ("4.0.102", "staging-c200000-1")
+    check("holder: alone, the run's own set holds the floating tags", held("4.0.102", "c200000"), mine)
+    check("holder: an older commit does not take them", held("4.0.102", "c200000", c1), mine)
+    check("holder: a newer commit does, and is named by its staging tag", held("4.0.102", "c200000", c1, c3), ("4.0.103", "staging-c300000-9"))
+    check("holder: a newer commit takes them although its number is LOWER",
+          held("4.0.102", "c200000", row("4.0.100", "staging-c300000-9")), ("4.0.100", "staging-c300000-9"))
+    check("holder: an older commit does not take them although its number is HIGHER",
+          held("4.0.102", "c200000", row("4.0.104", "staging-c100000-7")), mine)
+    check("holder: a rebuild of the same commit takes them by its number",
+          held("4.0.102", "c200000", row("4.0.103", "staging-c200000-9", "c200000")), ("4.0.103", "staging-c200000-9"))
+    check("holder: without an order between the commits the number decides",
+          (held("4.0.102", "c200000", row("4.0.103", "staging-d000000-9"))[0], held("4.0.102", "c200000", row("4.0.101", "staging-d000000-9"))[0]),
+          ("4.0.103", "4.0.102"))
+    check("holder: another line's set never takes them", held("4.0.102", "c200000", row("3.1.103", "staging-c300000-9")), mine)
+    check("holder: a newer set without exactly one staging tag is named without one",
+          held("4.0.102", "c200000", row("4.0.103", "c300000")), ("4.0.103", ""))
+    for name, act in (("an unreadable compare", lambda: holder("c2" + "0" * 38, "4.0.102", "s", [c3], "4", lambda base, head: {})),
+                      ("an empty listing", lambda: holder("c2" + "0" * 38, "4.0.102", "s", [], "4", ordered))):
+        try:
+            act()
+            check(f"holder: {name} is no answer", "answered", "raised")
+        except ValueError:
+            check(f"holder: {name} is no answer", "raised", "raised")
     if failed:
         print(f"\n✗ {failed} self-test case(s) failed", file=sys.stderr)
         return 1
@@ -289,13 +367,16 @@ def self_test() -> int:
     return 0
 
 
-def tagged(repository: str) -> list[dict]:
+def tagged(repository: str, newest: int | None = None) -> list[dict]:
     """Every TAGGED manifest with its tags. No window is safe: all lines share the repository, so a quiet
     line's sets drop out of one (#10112), and a late run with a lower number can stand in it while the
     highest number does not (#10119). Without `--top` the CLI follows every page. The tags are read, not
-    the manifests: those are mostly untagged children, and one full listing of them took 175 s."""
+    the manifests: those are mostly untagged children, and one full listing of them took 175 s.
+    `newest` reads only that many of the last written tags, for `--holder` alone."""
     cmd = ["acr", "repository", "show-tags", "-n", "meshweaver", "--repository", repository,
            "--detail", "-o", "json", "--only-show-errors"]
+    if newest:
+        cmd += ["--orderby", "time_desc", "--top", str(newest)]
     rows: dict[str, dict] = {}
     code, listing = az_read.read(cmd)       # bounded, and asked again there
     if code:
@@ -324,6 +405,9 @@ def main() -> int:
     ap.add_argument("--compare")
     ap.add_argument("--newest-set", action="store_true")
     ap.add_argument("--admit", action="store_true")
+    ap.add_argument("--holder", action="store_true")
+    ap.add_argument("--version")
+    ap.add_argument("--staging")
     ap.add_argument("--repository")
     ap.add_argument("--major")
     ap.add_argument("--listing-out", help="also write the complete listing here (JSON: digest, tags), for a later step of the job")
@@ -332,12 +416,21 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_test:
         return self_test()
-    if args.newest_set or args.admit:
+    if args.newest_set or args.admit or args.holder:
         if not args.repository or not args.major:
             ap.error("--repository and --major are required")
         if args.admit and not (args.target and args.run_number):
             ap.error("--admit needs --target and --run-number")
+        if args.holder and not (args.target and args.version and args.staging):
+            ap.error("--holder needs --target, --version and --staging")
         try:
+            if args.holder:
+                repo = os.environ["GITHUB_REPOSITORY"]
+                version, staging, lines = holder(args.target, args.version, args.staging, tagged(args.repository, HOLDER_WINDOW),
+                                                 args.major, lambda base, head: retried(
+                                                     lambda: ghrest.gh_json(f"repos/{repo}/compare/{base}...{head}")))
+                print("\n".join([*lines, f"holder_version={version}", f"holder_staging={staging}"]))
+                return 0
             listing = tagged(args.repository)
             if args.listing_out:
                 part = f"{args.listing_out}.part"

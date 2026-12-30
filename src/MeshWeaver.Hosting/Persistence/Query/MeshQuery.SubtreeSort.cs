@@ -391,6 +391,7 @@ public partial class MeshQuery
             DefaultPath = null,
             ContextPath = null,
             ReportPartialReads = false,
+            TolerateTypos = false,
         };
         return runNodes(read)
             .Where(c => c.ChangeType == QueryChangeType.Initial)

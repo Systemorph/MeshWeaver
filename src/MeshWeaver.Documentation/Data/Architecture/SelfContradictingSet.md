@@ -49,7 +49,7 @@ read something, it is red.
 |---|---|---|
 | `main-cd.yml`, `arm` | `check-image-build-identity.sh <source> <version>` before phase C | writing `memex-portal-ai:<version>` onto an image whose `MESHWEAVER_PLATFORM_VERSION` (on any architecture) is not `<version>`. This is the write that produced the 9985 incident. |
 | `node-repo-publish-bake.yml`, after the bake | `assert-bake-floor.py --bake … --platform-version …` | publishing any bundle whose `producerPlatformVersion` is above the version reported by the portal the publication record names. Zero bundles, an unreadable bundle, a missing floor, or a floor that cannot be ordered against that version are all red. |
-| `main-cd.yml`, `promote` phase B | never backwards | moving `main`/`latest` when a newer set (a higher `mw-plugin-test:<line>-ci.<n>`) has already been promoted. This set's own version tags are still written. |
+| `main-cd.yml`, `promote` phase B | never backwards | moving `main`/`latest` when a set whose commit contains this one's has already been promoted (`cd-superseded.py --holder`). The question is asked again after the write; if a newer set was promoted meanwhile, its images are put back, provided every one of them is verified by digest in every registry; otherwise the tags are left to the newer run. The log says which. A newer run that dies before its commit tags is reported by its own CD alert and repaired by the next delivery, because the gate reads its set as incomplete. This set's own version tags are still written. |
 
 Floors are ordered as `PlatformReleaseOrder` orders them. Two continuous builds compare by run
 number, and two clean releases compare by `X.Y.Z`. A continuous build cannot be ordered against a
