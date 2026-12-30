@@ -131,11 +131,9 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
         public IObservable<GitHubMergeResult> MergePullRequest(GitHubMergePullRequestRequest request) => NotUsed<GitHubMergeResult>();
     }
 
-    private static CancellationToken Ct => TestContext.Current.CancellationToken;
-
-    private Task<T> AsSystem<T>(Func<IObservable<T>> run) =>
+    private Task<T> AsSystem<T>(Func<IObservable<T>> run, CancellationToken ct) =>
         Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(run)
-            .Timeout(TestTimeouts.Convergence).Await(Ct);
+            .Timeout(TestTimeouts.Convergence).Await(ct);
 
     private IPackageSource Source(string? origin = Origin) =>
         InstallOrigin.Bind(new NodeRepoPackageSource(repo.Fetch, Repository), origin);
@@ -150,27 +148,27 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
 
     private int ownWrites;
 
-    private async Task Change(Func<PackageManifest, PackageManifest> change)
+    private async Task Change(Func<PackageManifest, PackageManifest> change, CancellationToken ct)
     {
         ownWrites++;
-        await AsSystem(() => Mesh.GetMeshNodeStream(RecordPath).Update<PackageManifest>(change).Take(1));
+        await AsSystem(() => Mesh.GetMeshNodeStream(RecordPath).Update<PackageManifest>(change).Take(1), ct);
     }
 
     /// <summary>The record and the package's page once every write before this call is in the store; the
     /// version counts out this test's own writes.</summary>
-    private async Task<(long Version, PackageManifest Record, string? Page)> Stored()
+    private async Task<(long Version, PackageManifest Record, string? Page)> Stored(CancellationToken ct)
     {
         var mark = $"mark {ownWrites + 1}";
-        await Change(r => r with { Description = mark });
+        await Change(r => r with { Description = mark }, ct);
         var storage = Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>();
         var (version, record) = await Observable.Interval(TimeSpan.FromMilliseconds(20)).StartWith(0L)
             .Select(_ => storage.Read(RecordPath, Mesh.JsonSerializerOptions).Take(1)).Concat()
             .OfType<MeshNode>()
             .Select(n => (n.Version, Record: n.ContentAs<PackageManifest>(Mesh.JsonSerializerOptions)))
             .Where(read => read.Record?.Description == mark)
-            .Take(1).Timeout(TestTimeouts.Convergence).Await(Ct);
+            .Take(1).Timeout(TestTimeouts.Convergence).Await(ct);
         var page = await storage.Read($"{Package}/Guide", Mesh.JsonSerializerOptions)
-            .Take(1).Timeout(TestTimeouts.Convergence).Await(Ct);
+            .Take(1).Timeout(TestTimeouts.Convergence).Await(ct);
         Assert.NotNull(record);
         return (version - ownWrites, record, page?.Name);
     }
@@ -183,7 +181,7 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
     }
 
     /// <summary>What the webhook records when the repository's build at <paramref name="gitRef"/> is green.</summary>
-    private async Task GreenBuild(string gitRef)
+    private async Task GreenBuild(string gitRef, CancellationToken ct)
     {
         var path = BuildCompletion.PathFor("acme", "packages");
         var node = MeshNode.FromPath(path) with
@@ -191,54 +189,55 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
             NodeType = BuildCompletion.NodeType, Name = "build", State = MeshNodeState.Active,
             Content = new BuildCompletion { RepositoryUrl = Repository, HeadSha = gitRef, Branch = "main" },
         };
-        var response = await AsSystem(() => NodeFactory.CreateOrUpdateNode(node).Take(1));
+        var response = await AsSystem(() => NodeFactory.CreateOrUpdateNode(node).Take(1), ct);
         Assert.NotNull(response);
     }
 
     private PluginUpdateWatcher Watcher => Mesh.ServiceProvider.GetRequiredService<PluginUpdateWatcher>();
 
     /// <summary>One safety-net pass; it runs behind every pass a green build queued before it.</summary>
-    private Task SafetyNet() => Watcher.ReconcileNow().Timeout(TestTimeouts.Convergence).Await(Ct);
+    private Task SafetyNet(CancellationToken ct) => Watcher.ReconcileNow().Timeout(TestTimeouts.Convergence).Await(ct);
 
     /// <summary>The start of a process: installed at the source's tip, the last green build older.</summary>
-    private async Task<(long Version, PackageManifest Record, string? Page)> Started(string? installed = Newer)
+    private async Task<(long Version, PackageManifest Record, string? Page)> Started(CancellationToken ct, string? installed = Newer)
     {
         repo.Put("older", Older);
         repo.Put("tip", installed);
-        await AsSystem(() => InstallAt("tip"));
-        await Change(r => r with { UpdatePolicy = PackageUpdatePolicy.Auto, AutoUpdate = true });
+        await AsSystem(() => InstallAt("tip"), ct);
+        await Change(r => r with { UpdatePolicy = PackageUpdatePolicy.Auto, AutoUpdate = true }, ct);
         Watcher.Start();
-        return await Stored();
+        return await Stored(ct);
     }
 
     /// <summary>The measured case, then every later pass, then the builds that follow.</summary>
     [Fact(Timeout = 180_000)]
     public async Task AReplayedOlderBuild_IsSkipped_SaidOnce_AndTheNextNewerBuildIsTaken()
     {
-        Holds(await Started(), Newer);
+        var ct = TestContext.Current.CancellationToken;
+        Holds(await Started(ct), Newer);
 
-        await GreenBuild("older");
-        await SafetyNet();
-        var skipped = await Stored();
+        await GreenBuild("older", ct);
+        await SafetyNet(ct);
+        var skipped = await Stored(ct);
         Holds(skipped, Newer);
         Assert.Contains(Older, skipped.Record.OlderListingSkipped);
         Assert.Contains(Newer, skipped.Record.OlderListingSkipped);
 
         for (var pass = 0; pass < 3; pass++)
-            await SafetyNet();
-        var later = await Stored();
+            await SafetyNet(ct);
+        var later = await Stored(ct);
         Assert.Equal(skipped.Version, later.Version);
         Assert.Equal(skipped.Record.OlderListingSkipped, later.Record.OlderListingSkipped);
 
         // The build of what is installed turns green: nothing to do.
-        await GreenBuild("tip");
-        await SafetyNet();
-        Assert.Equal(skipped.Version, (await Stored()).Version);
+        await GreenBuild("tip", ct);
+        await SafetyNet(ct);
+        Assert.Equal(skipped.Version, (await Stored(ct)).Version);
 
         repo.Put("next", Newest);
-        await GreenBuild("next");
-        await SafetyNet();
-        var next = await Stored();
+        await GreenBuild("next", ct);
+        await SafetyNet(ct);
+        var next = await Stored(ct);
         Holds(next, Newest);
         Assert.Null(next.Record.OlderListingSkipped);
     }
@@ -250,18 +249,19 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
     [InlineData(null)]
     public async Task ADeliberateStepBack_IsTaken(string? intent)
     {
-        await Started();
-        await GreenBuild("older");
-        await SafetyNet();
+        var ct = TestContext.Current.CancellationToken;
+        await Started(ct);
+        await GreenBuild("older", ct);
+        await SafetyNet(ct);
 
-        await AsSystem(() => InstallAt("older", intent));
+        await AsSystem(() => InstallAt("older", intent), ct);
 
-        var back = await Stored();
+        var back = await Stored(ct);
         Holds(back, Older);
         Assert.Null(back.Record.OlderListingSkipped);
         // The pass at the same build agrees with it.
-        await SafetyNet();
-        Assert.Equal(back.Version, (await Stored()).Version);
+        await SafetyNet(ct);
+        Assert.Equal(back.Version, (await Stored(ct)).Version);
     }
 
     /// <summary>The registry pass: an older listing is refused while the repository the package came from is
@@ -271,15 +271,16 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
     [InlineData("github.com/acme/abandoned", Older)]
     public async Task AnotherSourcesOlderListing_IsTakenOnlyWhenTheFormerSourceIsGone(string installedFrom, string expected)
     {
-        await Started();
-        await Change(r => r with { Origin = installedFrom });
+        var ct = TestContext.Current.CancellationToken;
+        await Started(ct);
+        await Change(r => r with { Origin = installedFrom }, ct);
         var registry = Source("registry:https://registry.example.com");
-        var listed = await registry.ListPackages("older").Take(1).Timeout(TestTimeouts.Convergence).Await(Ct);
+        var listed = await registry.ListPackages("older").Take(1).Timeout(TestTimeouts.Convergence).Await(ct);
 
         await AsSystem(() => PackageUpdateReconciler.ReconcileInstalled(
-            Mesh, registry, "older", listed, "test", NullLogger.Instance));
+            Mesh, registry, "older", listed, "test", NullLogger.Instance), ct);
 
-        Holds(await Stored(), expected);
+        Holds(await Stored(ct), expected);
     }
 
     /// <summary>The number does not say which is older: the content decides, as before.</summary>
@@ -290,13 +291,14 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
     [InlineData(Newer, "nightly")]
     public async Task EqualOrUnreadableVersions_AreDecidedByContent(string? installed, string? built)
     {
-        await Started(installed);
+        var ct = TestContext.Current.CancellationToken;
+        await Started(ct, installed);
         repo.Put("rebuilt", built, "other text");
 
-        await GreenBuild("rebuilt");
-        await SafetyNet();
+        await GreenBuild("rebuilt", ct);
+        await SafetyNet(ct);
 
-        var taken = await Stored();
+        var taken = await Stored(ct);
         Assert.Equal("other text", taken.Page);
         Assert.Equal("hash of other text", taken.Record.ModuleVersion);
         Assert.Null(taken.Record.OlderListingSkipped);
@@ -306,28 +308,30 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
     [Fact(Timeout = 180_000)]
     public async Task AnUpdateOvertakenBeforeItsInstall_DoesNotReplaceTheNewerOne()
     {
-        await Started();
+        var ct = TestContext.Current.CancellationToken;
+        await Started(ct);
         repo.Put("next", Newest);
         repo.Put("tip", "4.1.9");
         tracking.BeforeTheInstall = () => InstallAt("tip").Select(_ => Unit.Default);
 
-        await GreenBuild("next");
-        await SafetyNet();
+        await GreenBuild("next", ct);
+        await SafetyNet(ct);
 
-        Holds(await Stored(), "4.1.9");
+        Holds(await Stored(ct), "4.1.9");
     }
 
     /// <summary>A package set to remind is not offered an older version as an update.</summary>
     [Fact(Timeout = 180_000)]
     public async Task AnOlderBuild_IsNotOfferedAsAnUpdate()
     {
-        await Started();
-        await Change(r => r with { UpdatePolicy = PackageUpdatePolicy.Notify, AutoUpdate = false });
+        var ct = TestContext.Current.CancellationToken;
+        await Started(ct);
+        await Change(r => r with { UpdatePolicy = PackageUpdatePolicy.Notify, AutoUpdate = false }, ct);
 
-        await GreenBuild("older");
-        await SafetyNet();
+        await GreenBuild("older", ct);
+        await SafetyNet(ct);
 
-        var after = await Stored();
+        var after = await Stored(ct);
         Holds(after, Newer);
         Assert.Null(after.Record.NotifiedModuleVersion);
         Assert.NotNull(after.Record.OlderListingSkipped);
