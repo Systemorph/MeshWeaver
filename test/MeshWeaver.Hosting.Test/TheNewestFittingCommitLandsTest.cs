@@ -80,7 +80,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         await Import(CommitC, ct);
 
-        (await SourceText(ct)).Should().Contain(CodeB, "B is the newest commit whose floor is stamped and met");
+        (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB, "B is the newest commit whose floor is stamped and met");
         var config = await Config(ct);
         config.LastSyncCommitSha.Should().Be(CommitB);
         config.LastAttemptedCommitSha.Should().Be(CommitC);
@@ -107,7 +107,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         await Import(CommitD, ct);
 
-        (await SourceText(ct)).Should().Contain(CodeB);
+        (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB);
         (await Config(ct)).LastSyncCommitSha.Should().Be(CommitB);
     }
 
@@ -123,7 +123,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         await Import(CommitD, ct);
 
-        (await SourceText(ct)).Should().Contain(CodeB, "C has no index.json, and B fits");
+        (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB, "C has no index.json, and B fits");
         (await Config(ct)).LastSyncCommitSha.Should().Be(CommitB);
     }
 
@@ -145,11 +145,40 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         var config = await Config(ct);
         config.LastSyncCommitSha.Should().Be(CommitA);
         config.LastAttemptDeclinedUnder.Should().BeNull("no trigger may skip D as settled");
+        config.LastSyncNote.Should().Contain("could not be read", "the record says that the search is still owed");
 
         repoClient.NotAnswering = null;
         await Import(CommitD, ct);
         (await SourceTextWhen(t => t.Contains(CodeC), ct)).Should().Contain(CodeC);
-        (await Config(ct)).LastSyncCommitSha.Should().Be(CommitC);
+        config = await Config(ct);
+        config.LastSyncCommitSha.Should().Be(CommitC);
+        config.LastSyncNote.Should().NotContain("could not be read", "the search got its answer");
+    }
+
+    /// <summary>An older commit fits, but its import breaks off: the record says so, and the next pass
+    /// tries it again.</summary>
+    [Fact(Timeout = 300_000)]
+    public async Task WhenTheOlderCommitsImportBreaksOff_TheRecordSaysSo_AndTheNextPassTriesAgain()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await LandedAtA(ct);
+        repoClient.Stage(CommitB, Stamped(CodeB));
+        repoClient.Stage(CommitC, Unstamped(CodeC));
+        repoClient.FetchedOnlyOnce = CommitB;
+
+        await Import(CommitC, ct);
+
+        var config = await Config(ct);
+        config.LastSyncCommitSha.Should().Be(CommitA);
+        config.LastAttemptDeclinedUnder.Should().BeNull("no trigger may skip C as settled");
+        config.LastSyncNote.Should().Contain($"The import of {CommitB[..8]}").And.Contain("did not finish");
+
+        repoClient.FetchedOnlyOnce = null;
+        await Import(CommitC, ct);
+        (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB);
+        config = await Config(ct);
+        config.LastSyncCommitSha.Should().Be(CommitB);
+        config.LastSyncNote.Should().NotContain("did not finish");
     }
 
     /// <summary>🚨 Never backwards: a Space that already holds a newer commit keeps it, although an older
@@ -228,14 +257,19 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
     private async Task Import(string commit, CancellationToken ct)
     {
+        attemptedFrom = DateTimeOffset.UtcNow;
         await Sync.ReimportAtCommit(Space, commit, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
         attempted = commit;
     }
 
     private string attempted = "";
+    private DateTimeOffset attemptedFrom;
 
+    /// <summary>The record the last <see cref="Import"/> left. The read answers from a copy that can still
+    /// be the previous one just after the write, and a second import of the same commit leaves the same
+    /// commit there, so the time of the attempt decides.</summary>
     private Task<GitHubSyncConfig> Config(CancellationToken ct)
-        => ConfigWhenOrCurrent(c => c.LastAttemptedCommitSha == attempted, ct);
+        => ConfigWhenOrCurrent(c => c.LastAttemptedCommitSha == attempted && c.LastSyncAttemptAt >= attemptedFrom, ct);
 
     private static IReadOnlyList<RepoFile> Stamped(string code, string floor = Floor, string? module = null)
         => Tree(code, StampOf(code, floor, module), floor, module);
@@ -347,6 +381,11 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         /// <summary>The commit whose files GitHub does not answer for now, or null.</summary>
         public string? NotAnswering { get; set; }
 
+        /// <summary>The commit whose tree is served once, for the search, and not again for the import.</summary>
+        public string? FetchedOnlyOnce { get; set; }
+
+        private int fetchesOfIt;
+
         public void Stage(string commit, IReadOnlyList<RepoFile> files)
         {
             ImmutableInterlocked.Update(ref trees, map => map.SetItem(commit, files));
@@ -374,7 +413,9 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         public IObservable<RepoSnapshot> Fetch(
             string repositoryUrl, string commitish, string? subdirectory, string accessToken)
-            => trees.TryGetValue(commitish, out var files)
+            => commitish == FetchedOnlyOnce && Interlocked.Increment(ref fetchesOfIt) > 1
+                ? Observable.Throw<RepoSnapshot>(new System.Net.Http.HttpRequestException("connection reset"))
+                : trees.TryGetValue(commitish, out var files)
                 ? Observable.Return(new RepoSnapshot(commitish, [.. files]))
                 : Observable.Throw<RepoSnapshot>(new NotSupportedException(
                     $"TheNewestFittingCommitLandsTest staged no tree for '{commitish}'."));

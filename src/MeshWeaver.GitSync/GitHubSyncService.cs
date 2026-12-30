@@ -732,9 +732,19 @@ public sealed class GitHubSyncService
         public static readonly FittingCommit None = new(null, null, true);
 
         /// <summary>The sentence for <see cref="GitHubSyncConfig.LastSyncNote"/>, or null.</summary>
-        public string? Note => Result is null ? null
-            : $"Until then this Space takes {Short(CommitSha)}, the newest commit whose platform floor is stamped "
-              + $"and met here ({Result.Outcome})";
+        public string? Note => (Result, Settled) switch
+        {
+            ({ } result, _) =>
+                $"Until then this Space takes {Short(CommitSha)}, the newest commit whose platform floor is stamped "
+                + $"and met here ({result.Outcome})",
+            (null, true) => null,
+            // Still owed: said here as well, not only in the activity log (MeshWeaver#10484).
+            (null, false) when CommitSha is null =>
+                "Whether an older commit fits this platform could not be read; the next pass searches again.",
+            (null, false) =>
+                $"The import of {Short(CommitSha)}, an older commit that fits this platform, did not finish; "
+                + "the next pass tries again.",
+        };
     }
 
     /// <summary>
