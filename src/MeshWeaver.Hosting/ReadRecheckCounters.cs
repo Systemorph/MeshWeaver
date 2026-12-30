@@ -22,6 +22,7 @@ internal sealed class ReadRecheckCounters
     private readonly ThreadLocal<bool> announcingRepeat = new();
     private long snapshots;
     private long repeatedSnapshots;
+    private long droppedRepeats;
     private long queuedOnOpen;
     private long queuedBySnapshot;
     private long queuedByRepeat;
@@ -39,6 +40,13 @@ internal sealed class ReadRecheckCounters
 
     /// <summary>Re-checks queued by an announced snapshot.</summary>
     public long QueuedBySnapshot => Interlocked.Read(ref queuedBySnapshot);
+
+    /// <summary>Frames that wrote again what a permission input already held, dropped before anyone re-decided
+    /// (MeshWeaver#10462). The proof that the drop is at work while <see cref="RepeatedSnapshots"/> stays low.</summary>
+    public long DroppedRepeats => Interlocked.Read(ref droppedRepeats);
+
+    /// <summary>Counts one dropped frame.</summary>
+    public void RepeatDropped() => Interlocked.Increment(ref droppedRepeats);
 
     /// <summary>The part of <see cref="QueuedBySnapshot"/> a repeated snapshot queued.</summary>
     public long QueuedByRepeat => Interlocked.Read(ref queuedByRepeat);
@@ -95,7 +103,7 @@ internal sealed class ReadRecheckCounters
         return opened == 0
             ? ""
             : Environment.NewLine + string.Create(CultureInfo.InvariantCulture,
-                $"  [READRECHECK] since start: snapshots={Snapshots} repeated={RepeatedSnapshots} "
+                $"  [READRECHECK] since start: snapshots={Snapshots} repeated={RepeatedSnapshots} dropped={DroppedRepeats} "
                 + $"queued: open={opened} bySnapshot={QueuedBySnapshot} (byRepeat={QueuedByRepeat}) byCommit={Interlocked.Read(ref queuedByCommit)} "
                 + $"ran={Ran} answeredLater={Interlocked.Read(ref answeredLater)} busy={Busy.TotalMilliseconds:0}ms "
                 + $"longest={Stopwatch.GetElapsedTime(0, Interlocked.Read(ref longestTicks)).TotalMilliseconds:0.0}ms");
