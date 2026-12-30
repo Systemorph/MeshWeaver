@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -32,11 +33,13 @@ namespace MeshWeaver.Hosting;
 /// <param name="services">Where the optional <see cref="IThreadPoolWorkerStacks"/> reader is resolved —
 /// a host without one still gets the <c>[POOLSTALL]</c> line, saying it cannot name the frame.</param>
 /// <param name="rechecks">What re-deciding the open reads costs, printed beside each <c>[POOLPAUSE]</c> line.</param>
+/// <param name="hubWork">What the hubs did, printed at the end of each <c>[POOLPAUSE]</c> line.</param>
 internal sealed class ProcessLivenessHeartbeatService(
     IConfiguration configuration,
     ILoggerFactory loggerFactory,
     IServiceProvider services,
-    ReadRecheckCounters? rechecks = null) : IHostedService
+    ReadRecheckCounters? rechecks = null,
+    HubWorkTimes? hubWork = null) : IHostedService
 {
     /// <summary>How often the loop wakes to notice <see cref="stopped"/>, so shutdown is not held by the cadence.</summary>
     private static readonly TimeSpan StopCheckSlice = TimeSpan.FromMilliseconds(250);
@@ -111,7 +114,7 @@ internal sealed class ProcessLivenessHeartbeatService(
         // on 2026-11-09 fell between two ticks that each read the pool as making progress.
         var queueProbe = new ThreadPoolQueueProbe(() => clock.Elapsed);
         // Names the cause of every pause Orleans logs, the ones too short for a [POOLSTALL] capture included.
-        var pauseWatch = new ThreadPoolPauseWatch(slice, ThreadPoolQueueCensus.Take);
+        var pauseWatch = new ThreadPoolPauseWatch(slice, ThreadPoolQueueCensus.Take, new(new ProcessorUseProbe().Read, hubWork));
 
         while (!stopped)
         {
@@ -337,6 +340,7 @@ public static class ProcessLivenessRegistration
     {
         ArgumentNullException.ThrowIfNull(services);
         services.TryAddSingleton<ReadRecheckCounters>();
+        services.TryAddSingleton(_ => new HubWorkTimes(TimeProvider.System));
         services.AddHostedService<ProcessLivenessHeartbeatService>();
         return services;
     }

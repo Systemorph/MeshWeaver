@@ -43,6 +43,8 @@ public class TheHeartbeatPrintsTheCachesReadRechecksTest(ITestOutputHelper outpu
             .Should().Within(TestTimeouts.Convergence).Match(
                 line => line.Contains("[READRECHECK] since start:", StringComparison.Ordinal) && printed.Ran > 0,
                 "the cache counts on the counter the heartbeat prints", cancellationToken: ct);
+        Assert.True(silo.GetRequiredService<HubWorkTimes>().Read().Held > TimeSpan.Zero,
+            "the hubs that answered the read are timed on the table the heartbeat prints");
     }
 
     /// <summary>The shared silo, with the heartbeat armed on its host as a portal arms it.</summary>
