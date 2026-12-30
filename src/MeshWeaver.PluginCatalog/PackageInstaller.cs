@@ -3320,6 +3320,8 @@ public static class PackageInstaller
                     HeldFrom = null,
                     // …and starts afresh: what an earlier install was compared with says nothing about this one.
                     OlderListingSkipped = null,
+                    FloorMet = null,
+                    FloorMetAt = null,
                     // The per-package policy (Auto / Notify / None) — seeded once, carried
                     // forward on every re-stamp; the legacy flag is kept consistent for readers
                     // that still branch on it.

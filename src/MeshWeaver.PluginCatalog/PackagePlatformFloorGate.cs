@@ -274,15 +274,44 @@ public static class PackagePlatformFloorGate
     /// Whether this reconcile sends the blocking ticket (pure): when another version is held or
     /// another floor holds it (<see cref="StatesTheSameHold"/>), when the last attempt was not accepted,
     /// or when the last accepted ticket is older than <see cref="RedispatchInterval"/>. Never once per
-    /// tick, and never because a process on another platform reads the same hold.
+    /// tick, and never because a process on another platform reads the same hold — nor when a process whose
+    /// platform meets this floor has already ended the hold (<see cref="IsMetElsewhere"/>).
     /// </summary>
     /// <param name="record">The install record as read.</param>
     /// <param name="sentence">The current <see cref="HeldSentence"/>.</param>
     /// <param name="now">Now.</param>
     public static bool ShouldDispatch(PackageManifest record, string sentence, DateTimeOffset now) =>
-        !StatesTheSameHold(record.HeldUpdate, sentence)
-        || record.HeldUpdateDispatchedAt is not { } at
-        || now - at >= RedispatchInterval;
+        !IsMetElsewhere(record, sentence, now)
+        && (!StatesTheSameHold(record.HeldUpdate, sentence)
+            || record.HeldUpdateDispatchedAt is not { } at
+            || now - at >= RedispatchInterval);
+
+    /// <summary>
+    /// Whether another process of this instance found this very floor MET for this very version within the last
+    /// <see cref="RedispatchInterval"/> (pure). It runs the newer platform, so its decision stands and this
+    /// process states no hold and sends no ticket.
+    ///
+    /// <para>🚨 Bounded on purpose: after a roll BACK nobody on the newer platform is left to withdraw the
+    /// statement, and the hold must be stated in the end.</para>
+    /// </summary>
+    /// <param name="record">The install record.</param>
+    /// <param name="sentence">This process's <see cref="HeldSentence"/>.</param>
+    /// <param name="now">Now.</param>
+    internal static bool IsMetElsewhere(PackageManifest record, string sentence, DateTimeOffset now) =>
+        record.FloorMet is { Length: > 0 } met
+        && record.FloorMetAt is { } at
+        && now - at < RedispatchInterval
+        && string.Equals($"held: {met}", HeldStateOf(sentence), StringComparison.Ordinal);
+
+    /// <summary>The record saying that <paramref name="candidate"/>'s floor is met here (pure); unchanged when it
+    /// declares none.</summary>
+    /// <param name="record">The install record.</param>
+    /// <param name="candidate">The listed package, whose floor this process found met.</param>
+    /// <param name="now">Now.</param>
+    internal static PackageManifest WithFloorMet(PackageManifest record, PackageManifest candidate, DateTimeOffset now) =>
+        Blank(candidate.MinMeshVersion) is not { } floor
+            ? record
+            : record with { FloorMet = $"{VersionOf(candidate)} {FloorHoldMarker} {floor}", FloorMetAt = now };
 
     private static string VersionOf(PackageManifest candidate) =>
         candidate.ReleasedVersion ?? candidate.Version ?? candidate.ModuleVersion ?? "the served version";
@@ -330,6 +359,14 @@ public static class PackagePlatformFloorGate
         string sentence, string? loadedModuleVersion, DateTimeOffset now, ILogger? logger, string? heldFrom)
     {
         var installed = InstalledVersionOf(record, loadedModuleVersion) ?? "(unknown)";
+        if (IsMetElsewhere(record, sentence, now))
+        {
+            logger?.LogInformation(
+                "Package {Id}: {Held} on this process's platform {Running}, but a process on a newer platform met "
+                + "that floor at {At}; its decision stands and nothing is recorded.",
+                candidate.Id, sentence, verdict.Running, record.FloorMetAt);
+            return Observable.Return(Unit.Default);
+        }
         if (!ShouldDispatch(record, sentence, now))
         {
             logger?.LogInformation(
