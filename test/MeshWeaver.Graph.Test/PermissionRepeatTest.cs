@@ -106,6 +106,67 @@ public class PermissionRepeatTest(ITestOutputHelper output) : MonolithMeshTestBa
             .Emit($"{how}: the row leaves the listing, the others stay", cancellationToken: ct);
     }
 
+    /// <summary>One re-run for everything that arrived during the first read, never one per entry.</summary>
+    [Fact(Timeout = 120000)]
+    public async Task ABacklog_CostsOneReRun_NotOnePerEntry()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var before = store.Walks;
+        var listed = Listing().Replay(1);
+        using var open = listed.Connect();
+        await listed.Where(l => l.Count == Partitions).Take(1).Should().Within(TestTimeouts.Convergence).Emit("every partition is listed", cancellationToken: ct);
+        await Settle(ct);
+        await Settle(ct);
+
+        Output.WriteLine($"walks={store.Walks - before} snapshots={Counters.Snapshots}");
+        Counters.Snapshots.Should().BeGreaterThan(Partitions * 2, "each partition's inputs answered");
+        (store.Walks - before).Should().BeInRange(2, Partitions, "the first run, then the answers together");
+    }
+
+    /// <summary>A listing waits for the first answer of each input.</summary>
+    [Theory(Timeout = 120000)]
+    [InlineData("denies", false)]
+    [InlineData("fails", false)]
+    [InlineData("allows", true)]
+    public async Task AListing_WaitsForTheFirstAnswerOfAnInput(string answer, bool shown)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        store.Remove("p0/_Policy"); // the held answer is the only one
+        held.Hold("p0");
+        var everListed = ImmutableHashSet<string>.Empty;
+        var listed = Listing().Do(l => ImmutableInterlocked.Update(ref everListed, set => set.Union(l))).Replay(1);
+        using var open = listed.Connect();
+        await held.Asked.Take(1).Should().Within(TestTimeouts.Convergence).Emit("the listing asks for the partition's policy", cancellationToken: ct);
+        await Settle(ct);
+        Volatile.Read(ref everListed).Should().NotContain("p0/n1", "the answer is still missing");
+
+        if (answer == "fails") held.Fail(); else held.Answer(Policy("p0", read: answer != "denies"));
+
+        await listed.Should().Within(TestTimeouts.Convergence)
+            .Match(l => l.Contains("p1/n1") && l.Contains("p0/n1") == shown, "the other partitions are listed", cancellationToken: ct);
+        await Settle(ct);
+        Volatile.Read(ref everListed).Contains("p0/n1").Should().Be(shown);
+    }
+
+    /// <summary>An input that changes during the first read is in the result.</summary>
+    [Fact(Timeout = 120000)]
+    public async Task AnInputChangedDuringTheFirstRead_IsInTheResult()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        held.Hold("p1");
+        var listed = Listing().Replay(1);
+        using var open = listed.Connect();
+        await held.Asked.Take(1).Should().Within(TestTimeouts.Convergence).Emit("the listing is opening", cancellationToken: ct);
+
+        store.Remove("p0/_Access/g0");
+        held.Answer(Policy("p1", read: true));
+
+        await listed.Where(l => l.Contains("p1/n1")).Take(1).Should().Within(TestTimeouts.Convergence).Emit("the listing opened", cancellationToken: ct);
+        await listed.Where(l => !l.Contains("p0/n1")).Take(1).Should().Within(TestTimeouts.Convergence).Emit("the change is in the result", cancellationToken: ct);
+        await Settle(ct);
+        await listed.Take(1).Should().Within(TestTimeouts.Convergence).Match(l => !l.Contains("p0/n1"), "it stays that way", cancellationToken: ct);
+    }
+
     /// <summary>Every value of a node is compared, except the three every write moves.</summary>
     [Fact]
     public void AFrameIsDropped_OnlyWhenNothingButItsWriteStampsChanged()
