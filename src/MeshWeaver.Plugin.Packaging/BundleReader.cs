@@ -77,6 +77,16 @@ public static class BundleReader
         public string? SourceCommit { get; init; }
 
         /// <summary>
+        /// The sha256 over what a module bundle was built WITH: the module builder's sources and the
+        /// inputs the producing repository declares (MeshWeaver.Plugins#7184). A changed builder moves no
+        /// package version, so this is what tells two bundles of one version apart by their builder.
+        /// <c>null</c> when the producer recorded none. DIAGNOSTIC: nothing gates on it. Equal values do
+        /// not promise equal bytes, because the platform image the module was compiled against is stated
+        /// by <see cref="FrameworkMvid"/>, not here.
+        /// </summary>
+        public string? BuilderInputs { get; init; }
+
+        /// <summary>
         /// 🚨 <b>The platform FLOOR — the producing platform build</b> (e.g. <c>3.0.0-ci.9215</c>,
         /// the producer's <c>PlatformBuildInfo.PlatformVersion</c>), policy
         /// <c>platform-backwards-compatibility</c>. Within one compatibility key
