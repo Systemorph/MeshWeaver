@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using System.Text.Json;
 using System.Threading.Tasks;
 using MeshWeaver.AI;
@@ -78,6 +79,60 @@ public class NearMatchesAreNotCountedAsMatchesTest(ITestOutputHelper output) : M
         change.Items.Select(n => n.Path).Order(StringComparer.Ordinal).Should().Equal("a/both", anotherMatches ? "b/match" : "a/near");
         change.Approximate.Should().Be(!anotherMatches);
         change.OmittedRows.Should().Be(anotherMatches ? 0 : 1);
+    }
+
+    /// <summary>
+    /// A row that changes while another provider still reads belongs to the first answer (#10503). When a matching
+    /// provider announces a row the near provider already named, the row is a match and is kept as one. When the near
+    /// provider announces a change of a row a matching provider holds, the row stays a match.
+    /// </summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARowThatChangesBeforeTheFirstAnswer_StaysAMatch(bool nearProviderAnnounces)
+    {
+        using var near = new Subject<QueryResultChange<MeshNode>>();
+        using var match = new Subject<QueryResultChange<MeshNode>>();
+        using var slow = new Subject<QueryResultChange<MeshNode>>();
+        var answer = ((IMeshQueryCore)new MeshQuery(
+                [new StreamedAnswer("near", near), new StreamedAnswer("match", match), new StreamedAnswer("slow", slow)], Mesh))
+            .Query<MeshNode>(new MeshQueryRequest { Query = $"{Mistyped} partitions:all", TolerateTypos = true }, Mesh.JsonSerializerOptions)
+            .Replay();
+        using var open = answer.Connect();
+
+        // Sent only once all three are read: a replay to a later reader would lose the order between providers.
+        await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L)
+            .FirstAsync(_ => near.HasObservers && match.HasObservers && slow.HasObservers)
+            .Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+
+        near.OnNext(Change(QueryChangeType.Initial, true, "a/both", "a/near"));
+        match.OnNext(nearProviderAnnounces ? Change(QueryChangeType.Initial, false, "a/both") : Change(QueryChangeType.Initial, false));
+        (nearProviderAnnounces ? near : match).OnNext(Change(
+            nearProviderAnnounces ? QueryChangeType.Updated : QueryChangeType.Added, false, "a/both"));
+        slow.OnNext(Change(QueryChangeType.Initial, false));
+
+        var first = await answer.FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+
+        first.Items.Select(n => n.Path).Should().Equal("a/both");
+        first.Approximate.Should().BeFalse();
+    }
+
+    private static QueryResultChange<MeshNode> Change(QueryChangeType type, bool approximate, params string[] paths) => new()
+    {
+        ChangeType = type,
+        Items = paths.Select(MeshNode.FromPath).Select(node => node with { Name = node.Id, NodeType = "Markdown" }).ToList(),
+        Approximate = approximate,
+        Query = new QueryParser().Parse(Mistyped),
+        Timestamp = DateTimeOffset.UtcNow,
+    };
+
+    /// <summary>A provider that answers what the test sends, when it sends it.</summary>
+    private sealed class StreamedAnswer(string name, IObservable<QueryResultChange<MeshNode>> answers) : AnsweringProvider
+    {
+        public override string Name => name;
+
+        public override IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
+            => answers.OfType<QueryResultChange<T>>();
     }
 
     /// <summary>A store that honours <see cref="MeshQueryRequest.TolerateTypos"/> for the mistyped word.</summary>
