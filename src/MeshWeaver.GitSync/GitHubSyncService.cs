@@ -810,7 +810,7 @@ public sealed class GitHubSyncService
                 logger?.LogWarning(ex,
                     "[ModuleSync] {Space}: whether a commit older than {Held} fits this platform could not be read — "
                     + "it stays held", spacePath, Short(heldCommit));
-                return Observable.Return<(string?, bool)>((null, !MayAnswerLater(ex)));
+                return Observable.Return((Commit: (string?)null, Settled: !MayAnswerLater(ex)));
             })
             .SelectMany(found => found.Commit is not { } commit
                 ? Observable.Return(FittingCommit.None with { Settled = found.Settled })

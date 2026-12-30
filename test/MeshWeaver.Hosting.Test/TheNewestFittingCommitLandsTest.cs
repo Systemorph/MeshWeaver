@@ -86,7 +86,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         config.LastAttemptedCommitSha.Should().Be(CommitC);
         config.LastSyncOutcome.Should().Be(GitHubSyncService.DeclinedOutcome);
         config.LastAttemptDeclinedUnder.Should().NotBeNullOrEmpty("the triggers skip C until its condition changes");
-        config.ModuleVersions.Should().NotBeNull().And.Contain("Floor", TreeVersionOf(Stamped(CodeB)), "the Space holds B's tree");
+        (config.ModuleVersions?.GetValueOrDefault("Floor")).Should().Be(TreeVersionOf(Stamped(CodeB)), "the Space holds B's tree");
 
         // Once nothing holds the newest commit any more, it lands as before.
         newer.Set(null);
