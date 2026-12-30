@@ -118,12 +118,12 @@ public class UnservedAddressAuditTest
         reasserted.Should().BeEmpty("a claim is never taken from another host");
     }
 
-    /// <summary>A build without the question: the call faults.</summary>
+    /// <summary>A build without the question: it is not asked.</summary>
     [Fact]
     public void AMemberWithoutTheQuestion_LeavesItUndecided()
     {
         answer = (silo, _) => silo.Equals(B)
-            ? Observable.Throw<string[]>(new NotSupportedException("no such method"))
+            ? Observable.Throw<string[]>(new QuestionNotKnownException(silo))
             : Observable.Return(Array.Empty<string>());
         RefusePastTheGrace(Audit());
 
@@ -322,6 +322,7 @@ public class UnservedAddressAuditTest
 
     [Theory]
     [InlineData("failed", "answered with an error")]
+    [InlineData("older", "a build without the question")]
     [InlineData("silent", "did not answer in time")]
     [InlineData("unavailable", "did not answer in time")]
     [InlineData("joining", "still joining")]
@@ -342,6 +343,7 @@ public class UnservedAddressAuditTest
         {
             "twice" => Observable.Return(addresses),
             _ when silo.Equals(A) => Observable.Return(Array.Empty<string>()),
+            "older" => Observable.Throw<string[]>(new QuestionNotKnownException(silo)),
             "failed" => Observable.Throw<string[]>(new NotSupportedException("no such method")),
             "silent" => Observable.Never<string[]>(),
             "unavailable" => Observable.Throw<string[]>(new SiloUnavailableException("the process is not reachable")),

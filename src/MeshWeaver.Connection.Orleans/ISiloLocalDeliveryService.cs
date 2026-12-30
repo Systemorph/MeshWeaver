@@ -25,8 +25,12 @@ namespace MeshWeaver.Connection.Orleans;
 /// status; the system target keeps answering calls until the silo's message centre goes down, which
 /// is after every grain on it has been deactivated.</para>
 ///
+/// <para>🚨 A method added here is unknown to the previous build during a rolling update. Call it only
+/// through <c>SiloLocalDeliveryClient.OnIfItHas</c>, which leaves a silo without it alone (#10454).</para>
+///
 /// <para>Full reference: <c>Doc/Architecture/PodHubClaimReassertion</c>, section #7842.</para>
 /// </summary>
+[PublishesMethods]
 public interface ISiloLocalDeliveryService : IGrainService
 {
     /// <summary>
