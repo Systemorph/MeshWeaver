@@ -1371,7 +1371,7 @@ public partial class MeshQuery : IMeshQueryCore
                                 // forwarded AHEAD of the Initial that every fold treats as a reset.
                                 if (initialCount != initialTarget)
                                 {
-                                    FoldIntoPendingInitial(change, idx, providerHits, initialPaths, initialIdentities, removedBeforeInitial);
+                                    FoldIntoPendingInitial(change, idx, providerHits, approximate, initialPaths, initialIdentities, removedBeforeInitial);
                                     return;
                                 }
                                 if (TryFilterDuplicateLiveChange(change, liveItems, out var filtered))
@@ -1967,6 +1967,7 @@ public partial class MeshQuery : IMeshQueryCore
         QueryResultChange<T> change,
         int providerIndex,
         List<(T Item, double Score)>[] providerHits,
+        bool[] approximate,
         HashSet<string> initialPaths,
         HashSet<T> initialIdentities,
         HashSet<string> removedBeforeInitial)
@@ -1982,21 +1983,26 @@ public partial class MeshQuery : IMeshQueryCore
                 // storage provider's ProcessBatch emits none), and an Updated must not demote a
                 // ranked hit to 0 — it is the same row, re-read.
                 double? heldScore = null;
-                foreach (var hits in providerHits)
+                var holder = providerIndex;
+                for (var p = 0; p < providerHits.Length; p++)
                 {
+                    var hits = providerHits[p];
                     var at = hits.FindIndex(hit => hit.Item is MeshNode held
                         && string.Equals(held.Path, path, StringComparison.OrdinalIgnoreCase));
                     if (at < 0)
                         continue;
                     heldScore ??= hits[at].Score;
                     hits.RemoveAt(at);
+                    // A provider of near matches brings the newer copy, but the row stays the match it is.
+                    if (approximate[providerIndex] && !approximate[p])
+                        holder = p;
                 }
                 initialPaths.Remove(path);
                 if (change.ChangeType is QueryChangeType.Added or QueryChangeType.Updated)
                 {
                     removedBeforeInitial.Remove(path);
                     initialPaths.Add(path);
-                    providerHits[providerIndex].Add((item, announced ?? heldScore ?? 0.0));
+                    providerHits[holder].Add((item, announced ?? heldScore ?? 0.0));
                 }
                 else if (change.ChangeType == QueryChangeType.Removed)
                     removedBeforeInitial.Add(path);
