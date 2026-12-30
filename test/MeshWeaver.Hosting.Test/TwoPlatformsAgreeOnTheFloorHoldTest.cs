@@ -250,7 +250,11 @@ public class TwoPlatformsAgreeOnTheFloorHoldTest(ITestOutputHelper output)
         landed.Tracked = syncOwned;
         await Install(id, ct);
         if (!syncOwned)
-            await Write(id, r => r with { UpdatePolicy = PackageUpdatePolicy.Notify, AutoUpdate = false }, ct);
+            // Stamped as an administrator's choice: PackageAutoUpdateMigration moves an unstamped one to Auto at boot.
+            await Write(id, r => r with
+            {
+                UpdatePolicy = PackageUpdatePolicy.Notify, AutoUpdate = false, UpdatePolicySetAt = DateTimeOffset.UtcNow,
+            }, ct);
         var candidate = Listed(id, Newer, Floor);
         if (theOlderPassedFirst)
             await Pass(OldPlatform, candidate, ct);
