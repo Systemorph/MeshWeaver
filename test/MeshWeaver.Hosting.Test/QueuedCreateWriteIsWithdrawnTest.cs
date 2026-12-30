@@ -35,6 +35,7 @@ internal sealed class HotRowLaneStorageAdapter(InMemoryStorageAdapter inner, boo
     private readonly IoPool _budget = new(16);
     private readonly ConcurrentDictionary<string, SerialWriteLane> _lanes = new(StringComparer.OrdinalIgnoreCase);
     private ImmutableDictionary<string, TimeSpan> _slowInserts = ImmutableDictionary<string, TimeSpan>.Empty;
+    private ImmutableDictionary<string, IObservable<Unit>> _heldInserts = ImmutableDictionary<string, IObservable<Unit>>.Empty;
     private int _leavesRun;
 
     /// <summary>How many insert leaves the lanes actually invoked.</summary>
@@ -43,6 +44,10 @@ internal sealed class HotRowLaneStorageAdapter(InMemoryStorageAdapter inner, boo
     /// <summary>Makes the insert of <paramref name="path"/> itself take <paramref name="cost"/> once it runs.</summary>
     public void SlowInsert(string path, TimeSpan cost)
         => ImmutableInterlocked.Update(ref _slowInserts, d => d.SetItem(path, cost));
+
+    /// <summary>Makes the insert of <paramref name="path"/>, once it runs, end when <paramref name="until"/> emits.</summary>
+    public void HoldInsert(string path, IObservable<Unit> until)
+        => ImmutableInterlocked.Update(ref _heldInserts, d => d.SetItem(path, until));
 
     private SerialWriteLane LaneOf(string path)
     {
@@ -70,7 +75,8 @@ internal sealed class HotRowLaneStorageAdapter(InMemoryStorageAdapter inner, boo
         {
             Interlocked.Increment(ref _leavesRun);
             var cost = _slowInserts.GetValueOrDefault(node.Path, TimeSpan.Zero);
-            return Observable.Timer(cost)
+            var held = _heldInserts.GetValueOrDefault(node.Path) ?? Observable.Timer(cost).Select(_ => Unit.Default);
+            return held.Take(1)
                 .SelectMany(_ => inner.WriteIfVersion(node, expectedVersion, options).Take(1))
                 .Await(ct);
         }));

@@ -913,8 +913,6 @@ public static class MeshExtensions
         string operation, string subject, TimeSpan budget, string initialStage, Action<TimeoutTerminal> reportTimeout)
     {
         private string stage = initialStage;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> outstanding =
-            new(StringComparer.OrdinalIgnoreCase);
         // WHEN each stage was entered (#9855): a stalled verdict named only the stage it ended in, so
         // a move that stalled at delete-source could not say whether the delete was slow or the copy
         // had spent the budget before it. The timeline answers that from the one line that is logged.
@@ -931,32 +929,52 @@ public static class MeshExtensions
         /// <summary>Every stage entered so far, with the seconds after the request it was entered at.</summary>
         internal string Timeline() => DescribeTimeline(System.Threading.Volatile.Read(ref entered));
 
-        /// <summary>Marks a target write the stalled verdict must name until it settles.</summary>
-        public void Outstanding(string path) => outstanding.TryAdd(path, 0);
-
-        public void Settled(string path) => outstanding.TryRemove(path, out _);
+        /// <summary>
+        /// The operation asked for one target write. Never taken back: a withdrawn create answers at once,
+        /// and a list it left on answering lost it before the verdict could count it.
+        /// </summary>
+        public void Issued(string path) => ImmutableInterlocked.Update(ref issued, paths => paths.Add(path));
 
         // HOW FAR the target writes got (MeshWeaver#10467): the paths still outstanding, cut at ten, could
         // not tell a copy that was writing steadily but too slowly from one that a single leg had stopped.
         private int planned;
-        private ImmutableList<TimeSpan> landed = [];
+        private ImmutableHashSet<string> issued = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
+        private ImmutableDictionary<string, TimeSpan> landed =
+            ImmutableDictionary.Create<string, TimeSpan>(StringComparer.OrdinalIgnoreCase);
+        private MeshWeaver.Mesh.Threading.CopyCreates? creates;
+
+        /// <summary>The copy's creates: those that have not started are withdrawn when the deadline fires.</summary>
+        public void Withdraws(MeshWeaver.Mesh.Threading.CopyCreates? group) => creates = group;
 
         /// <summary>How many target writes the operation makes in all.</summary>
         public void Planned(int count) => System.Threading.Volatile.Write(ref planned, count);
 
         /// <summary>One target write was answered as written, now.</summary>
-        public void Landed()
+        public void Landed(string path)
         {
             var at = clock.Elapsed;
-            ImmutableInterlocked.Update(ref landed, list => list.Add(at));
+            ImmutableInterlocked.Update(ref landed, writes => writes.SetItem(path, at));
         }
 
         private string Describe()
         {
             var current = System.Threading.Volatile.Read(ref stage);
-            return outstanding.IsEmpty
-                ? current
-                : $"{current} ({DescribeWrites(System.Threading.Volatile.Read(ref planned), System.Threading.Volatile.Read(ref landed), [.. outstanding.Keys])})";
+            var total = System.Threading.Volatile.Read(ref planned);
+            if (total == 0)
+                return current;
+            // First the decision, then the counts: after GiveUp no further write starts, so what was asked
+            // for and had not started is final. `landed` is read last, and a write that landed in between
+            // counts as written, not as running. Every planned write is in exactly one of the groups.
+            var givenUp = creates?.GiveUp();
+            var asked = System.Threading.Volatile.Read(ref issued);
+            var neverIssued = total - asked.Count;
+            var written = System.Threading.Volatile.Read(ref landed);
+            var unanswered = asked.Where(p => !written.ContainsKey(p)).ToImmutableArray();
+            var running = unanswered.Where(p => givenUp?.Started.Contains(p) != false).ToImmutableArray();
+            var withdrawn = unanswered.Except(running)
+                .Select(p => (Path: p, Stage: givenUp?.Withdrawn.GetValueOrDefault(p) ?? "not begun"))
+                .ToImmutableArray();
+            return $"{current} ({DescribeWrites(total, written.Values.ToImmutableArray(), running, withdrawn, neverIssued)})";
         }
 
         public IObservable<T> StalledVerdict<T>() => Observable.Defer(() =>
@@ -968,24 +986,38 @@ public static class MeshExtensions
     }
 
     /// <summary>
-    /// How far a copy's target writes had got when its deadline fired: how many of how many were written,
-    /// when the first and the last of them were, and which are still outstanding (the first ten by name).
+    /// How far a copy's target writes had got when its deadline fired: how many of how many are at the
+    /// target, when the first and the last of them were written, which are still being written (the first
+    /// ten by name), and how many were withdrawn before they started.
     /// </summary>
-    /// <param name="planned">How many writes the copy makes in all; 0 when it is not known yet.</param>
+    /// <param name="planned">How many writes the copy makes in all.</param>
     /// <param name="landed">When each write was answered as written, counted from the request.</param>
-    /// <param name="outstanding">The target paths whose write has not been answered.</param>
+    /// <param name="running">The target paths whose write had started and has not been answered.</param>
+    /// <param name="withdrawn">The target paths that were withdrawn, each with the stage it was waiting at.</param>
+    /// <param name="neverIssued">How many writes the copy had not even asked for yet.</param>
     /// <returns>The sentence part the stalled verdict puts in parentheses behind its stage.</returns>
-    internal static string DescribeWrites(int planned, IReadOnlyCollection<TimeSpan> landed, IReadOnlyCollection<string> outstanding)
+    internal static string DescribeWrites(
+        int planned, IReadOnlyCollection<TimeSpan> landed, IReadOnlyCollection<string> running,
+        IReadOnlyCollection<(string Path, string Stage)> withdrawn, int neverIssued)
     {
         const int named = 10;
-        var progress = planned <= 0
+        var progress = landed.Count == 0
+            ? $"0 of {planned} written"
+            : FormattableString.Invariant(
+                $"{landed.Count} of {planned} written, the first at {landed.Min().TotalSeconds:0.0}s and the last at {landed.Max().TotalSeconds:0.0}s");
+        var more = running.Count > named ? $" and {running.Count - named} more" : "";
+        var writing = running.Count == 0
             ? ""
-            : landed.Count == 0
-                ? $"0 of {planned} written; "
-                : FormattableString.Invariant(
-                    $"{landed.Count} of {planned} written, the first at {landed.Min().TotalSeconds:0.0}s and the last at {landed.Max().TotalSeconds:0.0}s; ");
-        var more = outstanding.Count > named ? $" and {outstanding.Count - named} more" : "";
-        return $"{progress}outstanding: {string.Join(", ", outstanding.Order(StringComparer.Ordinal).Take(named))}{more}";
+            : $"; {running.Count} still being written: {string.Join(", ", running.Order(StringComparer.Ordinal).Take(named))}{more}";
+        var stages = withdrawn.GroupBy(w => w.Stage, StringComparer.Ordinal)
+            .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal)
+            .Select(g => $"{g.Count()} waiting at {g.Key}, first {g.Select(w => w.Path).Order(StringComparer.Ordinal).First()}")
+            .Concat(neverIssued > 0 ? new[] { $"{neverIssued} not asked for yet" } : Array.Empty<string>());
+        var notWritten = withdrawn.Count + Math.Max(0, neverIssued);
+        var taken = notWritten == 0
+            ? ""
+            : $"; {notWritten} withdrawn before they started and not written ({string.Join("; ", stages)})";
+        return $"{progress}{writing}{taken}";
     }
 
     /// <summary>
@@ -1674,15 +1706,20 @@ public static class MeshExtensions
         var reportTimeoutTerminal = hub.ServiceProvider.TimeoutTerminalReporter();
         var createProgress = new LifecycleStageProgress("CreateNode", node.Path, createBudget, CreateStageAuthorshipSource,
             reportTimeoutTerminal);
-        void EnterCreateStage(string stage)
-        {
-            createProgress.Enter(stage);
-            hub.NoteRequestStage(request.Id, $"CREATE_STAGE {stage}");
-        }
         // Whether the store has STARTED this create's write (MeshWeaver#7464). A write still queued
         // in a store lane when the deadline passes is withdrawn there and answered "nothing was
         // written" — only a STARTED write leaves the outcome unknown.
         var writeTurn = new StoreWriteTurn();
+        // A create of a copy can be taken back until it starts to write (MeshWeaver#10467); null otherwise.
+        var copyTurn = hub.ServiceProvider.GetService<CopyCreateRegistry>()
+            ?.TurnFor(capturedRequest.CopyGroup, node.Path, writeTurn);
+        void EnterCreateStage(string stage)
+        {
+            createProgress.Enter(stage);
+            if (copyTurn is not null)
+                copyTurn.Stage = stage;
+            hub.NoteRequestStage(request.Id, $"CREATE_STAGE {stage}");
+        }
 
         // The VERIFIED stored source this create relocates, or null — what the content guard may
         // compare a relocation against (NodeValidationContext.RelocatedFrom). Never the message's
@@ -1999,6 +2036,8 @@ public static class MeshExtensions
                             // which leaves an admitted write the rest of the budget to commit.
                             IObservable<(string mode, MeshNode node)> Write() => Observable.Defer(() =>
                             {
+                                if (copyTurn is not null && !copyTurn.TryStart())
+                                    return Observable.Throw<(string mode, MeshNode node)>(new CopyCreateWithdrawnException(newNode.Path));
                                 EnterCreateStage(CreateStageWrite);
                                 var enriched = newNode;
                                 writeStarted = true;
@@ -2077,6 +2116,7 @@ public static class MeshExtensions
                         });
                     });
             })
+            .EndWhenWithdrawn(copyTurn, node.Path)
             // ONE result — and the deadline below bounds only the wait FOR it, never the
             // post-creation leg that owns the reply after it. 🚨 Not the absolute-time Timeout
             // overload: that one bounds the whole SEQUENCE, i.e. until completion, and Take(1)
@@ -2308,6 +2348,19 @@ public static class MeshExtensions
                         return;
                     }
                     hub.NoteRequestStage(request.Id, $"CREATE_CHAIN_ERROR {ex.GetType().Name}");
+                    if (ex is CopyCreateWithdrawnException)
+                    {
+                        // The copy that issued this create has given up and says so itself, once, with the
+                        // number of creates it withdrew (#10467). Nothing was written and nothing failed here.
+                        writeTurn.Close();
+                        logger.LogDebug("[CreateNode] withdrawn path={Path}: {Reason}", node.Path, ex.Message);
+                        Respond(CreateNodeResponse.FailWith(
+                            LocalizableText.Keyed(
+                                $"Node creation at '{node.Path}' was cancelled before it completed.",
+                                "activity.node.create.cancelled", ("path", node.Path)),
+                            NodeCreationRejectionReason.Unavailable));
+                        return;
+                    }
                     if (ex is LifecycleVerdictStalledException { Stage: CreateStageWrite } && writeTurn.TryWithdraw())
                     {
                         // 🚨 QUEUED, NOT RUNNING: THE OUTCOME IS KNOWN (MeshWeaver#7464). The deadline
@@ -11723,6 +11776,19 @@ public static class MeshExtensions
         var unsettled = false;
         var createStarted = false;
 
+        // 🚨 A COPY THAT HAS ANSWERED STARTS NO FURTHER WRITE (MeshWeaver#10467). Each create below has a
+        // budget of its own that ends after this copy's, so creates still waiting for their turn went on
+        // to write after the caller had been told that the copy failed. At the deadline the ones that
+        // have not started are withdrawn; the ones being written finish and are named in the verdict.
+        var copyCreateRegistry = hub.ServiceProvider.GetService<CopyCreateRegistry>();
+        var copyCreates = copyCreateRegistry?.Open();
+        copyProgress.Withdraws(copyCreates);
+        void CloseCopyCreates()
+        {
+            if (copyCreates is not null)
+                copyCreateRegistry?.Close(copyCreates);
+        }
+
         // Wraps a per-node CreateNode so its eager AccessContext capture (MeshService.CaptureContext)
         // sees the caller's identity even though this runs on a scheduler thread. The scope opens on
         // Subscribe — exactly when the cold CreateNode's Defer reads the AsyncLocal and posts.
@@ -11735,7 +11801,9 @@ public static class MeshExtensions
         // ImpersonationScopeSites.allow; the satellite sweep above widens the window (more creates
         // per copy), so it is closed here rather than left for the ledger.
         IObservable<MeshNode> CreateUnderCaller(MeshNode node) =>
-            accessService.RunAs(callerAccessContext, () => meshService.CreateNode(node));
+            accessService.RunAs(callerAccessContext, () => copyCreates is null
+                ? meshService.CreateNode(node)
+                : copyCreates.Within(() => meshService.CreateNode(node)));
 
         // A PRESERVING copy carries authorship by naming the stored source (CreateNodeRequest.
         // AuthorshipFrom): the create handler re-checks the move entitlement and reads the stamps
@@ -11746,6 +11814,7 @@ public static class MeshExtensions
                     {
                         CreatedBy = callerAccessContext?.ObjectId,
                         AuthorshipFrom = fromPath,
+                        CopyGroup = copyCreates?.Id,
                     },
                     o => callerAccessContext is null
                         ? o.WithTarget(hub.NodeOperationTarget())
@@ -11857,13 +11926,13 @@ public static class MeshExtensions
                 .Do(_ =>
                 {
                     ImmutableInterlocked.Update(ref written, w => w.Add(retargeted.Path));
-                    copyProgress.Landed();
+                    copyProgress.Landed(retargeted.Path);
                 });
-            // Which TARGET creates are still outstanding is what a stalled verdict has to name.
+            // Which TARGET creates have not been written is what a stalled verdict has to name.
             return Observable.Defer(() =>
             {
-                copyProgress.Outstanding(retargeted.Path);
-                return create.Finally(() => copyProgress.Settled(retargeted.Path));
+                copyProgress.Issued(retargeted.Path);
+                return create;
             });
         }
 
@@ -11925,6 +11994,7 @@ public static class MeshExtensions
         // GetRequiredService, so a mesh without one cannot issue this request at all.)
         if (copyRequest.RequireComplete && persistence is null)
         {
+            CloseCopyCreates();
             logger.LogError("[CopyNode] refusing {Source} -> {Target}: no IStorageAdapter to enumerate the stored subtree",
                 sourcePath, targetPath);
             hub.Post(CopyNodeResponse.Fail(
@@ -12360,6 +12430,7 @@ public static class MeshExtensions
             })
             .Take(1)
             .Timeout(copyDeadline, copyProgress.StalledVerdict<(MeshNode Root, int Desc, int Sat)>())
+            .Finally(CloseCopyCreates)
             .Subscribe(
                 t =>
                 {
