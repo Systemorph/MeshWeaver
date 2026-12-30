@@ -139,6 +139,10 @@ model so the thread keeps running. Three rules make that swap honest:
   model I asked for" from the node, without reading the chat text. An operator additionally gets a
   `MODEL_SUBSTITUTED` warning naming both models. There is deliberately no user-facing chat notice
   — an unusable pin is a configuration problem the user cannot act on mid-round.
+  The label under the answer names both models. When the round was moved because the requested model
+  was refused, its detail also says why in one sentence (`chat.modelMovedSpendingLimit`,
+  `chat.modelMovedNoCredit`, `chat.modelMovedKeyRejected`, `chat.modelMovedRateLimited`); an unknown
+  reason shows no sentence.
 - **Nothing usable ⇒ the round FAILS.** If the selection is unusable and the catalog offers no
   usable replacement *and* no agent could be built, the round terminates with
   `ThreadMessageStatus.Error` and a localized message naming the situation (`chat.noUsableModel`,
