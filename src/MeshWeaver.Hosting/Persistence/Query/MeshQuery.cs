@@ -1145,6 +1145,8 @@ public partial class MeshQuery : IMeshQueryCore
             // How many rows of each provider's latest Initial the merged frame leaves out: they used up
             // places under the provider's limit (QueryResultChange.OmittedRows).
             var omittedRows = new int[observables.Count];
+            // The providers whose Initial holds near matches only (QueryResultChange.Approximate).
+            var approximate = new bool[observables.Count];
             var initialCount = 0;
             var initialTarget = observables.Count;
             // Per-provider Initial tracking for the completion guard below.
@@ -1218,6 +1220,17 @@ public partial class MeshQuery : IMeshQueryCore
                         hit.Item is MeshNode node && string.Equals(node.Path, full, StringComparison.Ordinal)));
                 if (initialCount != initialTarget && !resolved)
                     return;
+                // Near matches answer only a query nothing matches: beside a real match they are left out.
+                var matched = providerHits.Where((hits, p) => hits.Count > 0 && !approximate[p]).Any();
+                if (matched)
+                    for (var p = 0; p < providerHits.Length; p++)
+                        if (approximate[p])
+                        {
+                            foreach (var hit in providerHits[p])
+                                if (hit.Item is MeshNode { Path: { Length: > 0 } near })
+                                    initialPaths.Remove(near);
+                            providerHits[p].Clear();
+                        }
                 foreach (var path in initialPaths)
                     liveItems.Add(path);
                 // Flat concat across providers — no priority shuffle. ClipMergedInitial
@@ -1238,6 +1251,7 @@ public partial class MeshQuery : IMeshQueryCore
                     // "every provider answered".
                     SilentProviders = silentProviders.Count == 0 ? null : silentProviders.ToArray(),
                     Degradations = degradations.Count == 0 ? null : degradations.ToArray(),
+                    Approximate = !matched && approximate.Any(near => near),
                     OmittedRows = omittedRows.Sum(),
                 });
                 if (request.ResolvesPath is not null)
@@ -1282,6 +1296,7 @@ public partial class MeshQuery : IMeshQueryCore
                                 var scores = change.Scores;
                                 var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                                 omittedRows[idx] = 0;
+                                approximate[idx] = change.Approximate;
                                 for (var j = 0; j < change.Items.Count; j++)
                                 {
                                     var item = change.Items[j];
@@ -1696,6 +1711,7 @@ public partial class MeshQuery : IMeshQueryCore
                 SilentProviders = change.SilentProviders,
                 SnapshotIncomplete = change.SnapshotIncomplete,
                 Degradations = change.Degradations,
+                Approximate = change.Approximate,
                 OmittedRows = change.OmittedRows,
                 Query = change.Query!,
                 Version = change.Version,

@@ -446,4 +446,26 @@ public class MeshQueryMergeContractTest
 
         await act.Should().ThrowAsync<InvalidOperationException>();
     }
+
+    /// <summary>
+    /// Near matches (Plugins#7187) answer only a query nothing matches: alone they arrive marked, and beside a row
+    /// of another provider that does match they are left out, whichever provider answers first.
+    /// </summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NearMatches_AreMarked_AndNeverMixedWithAMatch(bool anotherMatches, bool matchFirst)
+    {
+        var near = new FakeProvider("near", () => Observable.Return(Initial(Node("a/near")) with { Approximate = true }));
+        var other = new FakeProvider("other",
+            () => Observable.Return(anotherMatches ? Initial(Node("b/match")) : Initial()));
+
+        var change = await ((IMeshQueryCore)new MeshQuery(matchFirst ? [other, near] : [near, other], hub: null!))
+            .Query<MeshNode>(new MeshQueryRequest { Query = "recycel partitions:all", TolerateTypos = true }, Options)
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+
+        change.Items.Select(n => n.Path).Should().Equal(anotherMatches ? "b/match" : "a/near");
+        change.Approximate.Should().Be(!anotherMatches);
+    }
 }

@@ -801,6 +801,7 @@
   "search.showAll": "Alle anzeigen →",
   "search.showAllCount": "Alle {0} anzeigen",
   "search.empty": "Leer",
+  "search.approximate": "Nichts enthält genau diese Wörter. Angezeigt werden ähnliche Schreibweisen.",
   "search.noNamespace": "Kein Namespace",
   "search.askAgentForDescription": "Den Agent bitten, eine Beschreibung zu erstellen.",
   "files.newFolder": "Neuer Ordner",
