@@ -331,13 +331,15 @@ var idle = await workspace.GetMeshNodeStream(threadPath)
     .Should().Within(45.Seconds()).Match(t => t is { Status: ThreadExecutionStatus.Idle });
 ```
 
-When the source is **request/response with no stream surface** (a `GetDataRequest`, a query snapshot), poll reactively — the interval sets the cadence, `.Match` defines the condition, and `.Within` is the hard deadline:
+When the source is **request/response with no stream surface** (a `GetDataRequest`, a query snapshot), poll with `SerialPoll.Every` (`MeshWeaver.Fixture`) — it reads, waits the pause after that read has completed, and reads again; `.Match` defines the condition, and `.Within` is the hard deadline:
 
 ```csharp
-var match = await Observable.Interval(50.Milliseconds()).StartWith(0L)
-    .SelectMany(_ => meshService.QueryAsync<MeshNode>("nodeType:Story").ToObservable().ToList())
+var match = await SerialPoll.Every(50.Milliseconds(),
+        () => meshService.QueryAsync<MeshNode>("nodeType:Story").ToObservable().ToList())
     .Should().Within(15.Seconds()).Match(list => list.Count >= 3);
 ```
+
+🚨 **Do not write `Observable.Interval(…).StartWith(0L).SelectMany(_ => read())`.** It starts a read on every tick, whether or not the last one has finished. When a read ends in an operator that locks while it is torn down (`Zip`, `CombineLatest`), two overlapping reads can deadlock: each thread holds the gate the other one needs, and the test hangs until its per-test bound. It was measured on a loaded CI runner (MeshWeaver.Plugins#7119), and a fast machine never shows it. An interval that only looks at state in memory (`.Select(_ => …)`, `.Where(_ => …)`) starts no read and is fine.
 
 For a synced query, prefer `MeshService.Query<MeshNode>(MeshQueryRequest.FromQuery(q))` and filter on `c.ChangeType == QueryChangeType.Initial` — its first emission is the full snapshot that the old `QueryAsync().ToListAsync()` used to return.
 
