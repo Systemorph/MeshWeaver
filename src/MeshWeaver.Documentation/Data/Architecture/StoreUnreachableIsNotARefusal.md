@@ -251,6 +251,16 @@ The platform now re-issues them, once:
    `Unavailable` is never recorded again. A pending write is re-issued once and never retried for
    ever.
 
+**A NodeType release has two re-issuers, on purpose (#9202).** Its create is recorded in this ledger like
+every other, and the activation that stamped the build re-issues it as well
+([Release Failure Classes](../ReleaseFailureClasses), #7072). Each covers a loss the other cannot: the ledger
+covers a stamp the store never accepted, and the stamp covers a ledger that died with its process. The stamp
+reaching the store is itself evidence, so both can start at the same moment. Both use the SAME node id, so
+whichever comes second finds the node and leaves it alone: one release is stored, and one is adopted. Do not
+remove either path to save the second attempt.
+`TheLedgerLandsTheReleaseFirst_AndTheWatchAdoptsThatOne` and
+`BothReissueOnTheSameEvidence_AndOneReleaseIsStoredAndAdopted` (MeshWeaver.Compiler.Pipeline.Test) pin it.
+
 **What is never re-issued.** A create that was judged is never re-issued: refused for permission,
 for validation, or because the path exists. Only the store-unreachable arm records an intent.
 

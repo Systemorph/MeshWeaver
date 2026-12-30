@@ -363,6 +363,62 @@ public class ModulePackCommandTest : IDisposable
             "a refused invocation must not have written anything");
     }
 
+    /// <summary>
+    /// What the bundle was built WITH is recorded when stated and absent when not, and it leaves the
+    /// other two statements alone (MeshWeaver.Plugins#7184: a corrected builder re-published different
+    /// content under one version, and neither bundle said what built it).
+    /// </summary>
+    [Theory]
+    [InlineData("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
+    [InlineData(null)]
+    public void TheBuilderInputs_AreRecordedWhenStated_AndAbsentWhenNot(string? hash)
+    {
+        var outDir = Path.Combine(root, "out-builder-inputs-" + (hash is null ? "none" : "stated"));
+        var args = new List<string>
+        {
+            Path.Combine(root, "closure"),
+            "--module-name", "Widget",
+            "--plugin", "WidgetPkg",
+            "--package-version", "1.5.0",
+            "--framework-mvid", Identity,
+            "--out", outDir,
+        };
+        if (hash is not null)
+            args.AddRange(["--builder-inputs", hash]);
+
+        Assert.Equal(0, ModulePackCommand.Run([.. args]));
+
+        var (manifest, _) = BundleReader.ReadModule(File.ReadAllBytes(
+            Path.Combine(outDir, "MeshWeaver.Plugin.WidgetPkg.1.5.0.module.nupkg")));
+        Assert.Equal(hash, manifest!.BuilderInputs);
+        Assert.Equal(Identity, manifest.FrameworkMvid);
+        Assert.Null(manifest.SourceCommit);
+    }
+
+    /// <summary>A value that is no sha256 is refused, never recorded as if it were one.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08")]
+    [InlineData("9f86d081")]
+    [InlineData("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n")]
+    public void BuilderInputsThatAreNoSha256_AreRefused(string bad)
+    {
+        var outDir = Path.Combine(root, "out-bad-builder-inputs");
+        var exit = ModulePackCommand.Run(
+        [
+            Path.Combine(root, "closure"),
+            "--module-name", "Widget",
+            "--plugin", "WidgetPkg",
+            "--package-version", "1.5.0",
+            "--framework-mvid", Identity,
+            "--builder-inputs", bad,
+            "--out", outDir,
+        ]);
+
+        Assert.Equal(2, exit);
+        Assert.False(Directory.Exists(outDir), "a refused invocation must not have written anything");
+    }
+
     [Fact]
     public void APackedModuleBundle_RoundTripsThroughTheReader()
     {
