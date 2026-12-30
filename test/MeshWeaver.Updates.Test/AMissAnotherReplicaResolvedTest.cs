@@ -156,7 +156,7 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
 
         // Control: while the record is still held this lane leaves the package alone.
         HeldNodeTypeBundleRetry.PlanCaughtUp(Ledger.Misses, RegistryUrl,
-            CensusOf((LinksType, adopted with { DeliveryHoldReason = "waiting" })).SettledPartitions, _ => null)
+            CensusOf((LinksType, adopted with { DeliveryHoldReason = "waiting" })).SettledStampOf, _ => null)
             .Should().BeEmpty();
 
         Census((LinksType, adopted));
@@ -171,6 +171,35 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         var before = registry.Requests;
         await Pass(lane, ct);
         registry.Requests.Should().Be(before);
+    }
+
+    /// <summary>A package without any NodeType (guides, skills) has no record that could settle. Its
+    /// failed boot download is asked again like any other, and stops being asked once it arrived.</summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(BundleAdoptionKind.FetchFailed, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(BundleAdoptionKind.NotServed, HttpStatusCode.NotFound)]
+    public async Task APackageWithoutNodeTypes_IsAskedAgain_AfterAFailedDownload(
+        BundleAdoptionKind atBoot, HttpStatusCode refusal)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await Install(ct);
+        registry.Bundle = ContentOnlyBundle();
+        registry.Status = refusal;
+        (await Client().Adopt(Package).FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct)).Should().Be(0);
+        Ledger.Misses.Should().ContainSingle().Which.Kind.Should().Be(atBoot);
+        Census(("OtherPkg/Type", Build("v1")));
+        var lane = new HeldNodeTypeBundleRetry();
+
+        await Pass(lane, ct);
+        Ledger.Misses.Should().ContainSingle("the registry still does not send it").Which.Kind.Should().Be(atBoot);
+
+        registry.Status = HttpStatusCode.OK;
+        await Pass(lane, ct);
+        Ledger.Misses.Should().BeEmpty("the bundle arrived, and it states that it holds nothing to adopt");
+
+        var before = registry.Requests;
+        await Pass(lane, ct);
+        registry.Requests.Should().Be(before, "nothing is due any more");
     }
 
     /// <summary>The registry did not offer the package when this process booted, and does now (it was
@@ -239,7 +268,7 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
     public void OnlySettledRecordsAreStamped_AndOnlyABuildMovesTheStamp()
     {
         string? Stamp(params (string, NodeTypeDefinition?)[] records) =>
-            CensusOf(records).SettledPartitions.GetValueOrDefault(Package);
+            CensusOf(records).SettledStampOf(Package);
 
         var settled = Stamp((LinksType, Build("v1")), (NeedsNewerType, Build("v1")));
         settled.Should().NotBeNull();
@@ -253,6 +282,7 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         Stamp((LinksType, Build("v1")), (NeedsNewerType, Build("v1") with { CompiledFrameworkVersion = "another" }))
             .Should().BeNull("another image's build resolves nothing here");
         Stamp((LinksType, Build("v1")), (NeedsNewerType, null)).Should().BeNull("an unread record decides nothing");
+        Stamp(("OtherPkg/Type", null)).Should().BeEmpty("a package without NodeType records has none to wait for");
     }
 
     /// <summary>Which misses are asked about: partial ones and ones the index did not offer, of this
@@ -263,7 +293,7 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
         var partial = new BundleAdoptionOutcome(Package, BundleAdoptionKind.Adopted, RegistryUrl + "/", Adopted: 1, Offered: 2);
         var settled = new Dictionary<string, string> { [Package] = "A" };
         int Due(BundleAdoptionOutcome miss, IReadOnlyDictionary<string, string> records, HeldNodeTypeBundleRetry.CaughtUp? last = null) =>
-            HeldNodeTypeBundleRetry.PlanCaughtUp([miss], RegistryUrl, records, _ => last).Length;
+            HeldNodeTypeBundleRetry.PlanCaughtUp([miss], RegistryUrl, records.GetValueOrDefault, _ => last).Length;
 
         Due(partial, settled).Should().Be(1);
         Due(partial, new Dictionary<string, string>()).Should().Be(0, "a record is still held");
@@ -318,6 +348,16 @@ public class AMissAnotherReplicaResolvedTest(ITestOutputHelper output) : Monolit
                 return new BundleWriter.AssemblyEntry(type, () => new MemoryStream(bytes));
             }).ToArray(),
             sourceSha: null, content: null, sourceIncluded: null, producerPlatformVersion: null);
+        return buffer.ToArray();
+    }
+
+    private static byte[] ContentOnlyBundle()
+    {
+        using var buffer = new MemoryStream();
+        BundleWriter.Write(buffer, Package, Version, PrebuiltAssemblySeeder.LiveFrameworkMvid, [],
+            sourceSha: null,
+            content: [new BundleWriter.ContentEntry("Guide.md", () => new MemoryStream("# Guide"u8.ToArray()))],
+            sourceIncluded: true, producerPlatformVersion: null);
         return buffer.ToArray();
     }
 

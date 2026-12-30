@@ -234,6 +234,12 @@ names another build, or when the transfer failed (one request per pass, no furth
 both in memory, so a pass with nothing due reads neither the database nor the index. Pinned by
 `AMissAnotherReplicaResolvedTest`.
 
+A package without any NodeType, such as one that ships only guides and skills, has no record that could
+settle (2026-12-30, #9874). It was therefore never asked about again, and one failed download at boot kept
+`bundle_adoption` degraded until the process restarted. `NodeTypeLiveRecordCensus.SettledStampOf` now tells
+"no record" from "a record still unsettled", and the first counts as settled. Pinned by
+`AMissAnotherReplicaResolvedTest.APackageWithoutNodeTypes_IsAskedAgain_AfterAFailedDownload`.
+
 **A package the index did not offer is held against the index again** (2026-12-28, #9874). `NotAdvertised`
 and `FrameworkDeclined` are answers about the REGISTRY, not about the package: they change when the registry
 is rolled or publishes. A consumer that booted before its registry was rolled kept the miss until its own

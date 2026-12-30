@@ -69,7 +69,9 @@ namespace MeshWeaver.PluginCatalog;
 /// attempt here was partial, or whose bytes did not arrive (#10306), and whose records are settled now
 /// (<see cref="NodeTypeLiveRecordCensus.SettledPartitions"/>). The adoption answers "already served" for
 /// a build the records name and replaces the miss; a genuine miss stays one. At most ONE such attempt
-/// per state of the package's records, decided from memory: a pass with nothing due reads nothing.</para>
+/// per state of the package's records, decided from memory: a pass with nothing due reads nothing.
+/// A package with NO NodeType record has nothing that could still settle, so it counts as settled;
+/// it used to be left out, and a download that failed at boot stayed its miss until the restart.</para>
 ///
 /// <para>🚨 <b>A package the INDEX did not offer</b> (#9874). A registry that did not list the package,
 /// or whose index was built for another framework, answered about ITSELF, and that answer changes when
@@ -264,16 +266,17 @@ public sealed class HeldNodeTypeBundleRetry
     /// </summary>
     /// <param name="misses">The packages whose latest attempt still misses (<see cref="BundleAdoptionLedger.Misses"/>).</param>
     /// <param name="registryUrl">The registry this pass asks.</param>
-    /// <param name="settledRecords">Package → stamp of its settled records.</param>
+    /// <param name="settledStampOf">Package → stamp of its records, null while one is unsettled
+    /// (<see cref="NodeTypeLiveRecordCensus.SettledStampOf"/>).</param>
     /// <param name="last">What was last asked for a package in this lane.</param>
     internal static ImmutableArray<(string Package, string Records)> PlanCaughtUp(
         IEnumerable<BundleAdoptionOutcome> misses,
         string registryUrl,
-        IReadOnlyDictionary<string, string> settledRecords,
+        Func<string, string?> settledStampOf,
         Func<string, CaughtUp?> last)
         => misses
             .Where(m => string.Equals(m.Registry.TrimEnd('/'), registryUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
-            .SelectMany(m => settledRecords.TryGetValue(m.PluginId, out var records)
+            .SelectMany(m => settledStampOf(m.PluginId) is { } records
                              && IsDue(m, records, last(m.PluginId))
                 ? [(m.PluginId, records)]
                 : ImmutableArray<(string, string)>.Empty)
@@ -327,7 +330,7 @@ public sealed class HeldNodeTypeBundleRetry
                 return Observable.Return(0);
             var served = installedPackages.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
             var misses = ledger.Misses;
-            var due = PlanCaughtUp(misses, registryUrl, census.SettledPartitions,
+            var due = PlanCaughtUp(misses, registryUrl, census.SettledStampOf,
                     package => caughtUp.GetValueOrDefault(Key(registryUrl, package)))
                 .Where(x => served.Contains(x.Package))
                 .ToImmutableArray();
