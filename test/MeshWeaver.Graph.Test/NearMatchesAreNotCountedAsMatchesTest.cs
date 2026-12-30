@@ -26,7 +26,7 @@ public class NearMatchesAreNotCountedAsMatchesTest(ITestOutputHelper output) : M
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder) => base.ConfigureMesh(builder)
         .ConfigureServices(services => services.AddSingleton<IMeshQueryProvider>(new TypoTolerantStore()));
 
-    [Fact(Timeout = 120_000)]
+    [Fact(Timeout = TestTimeouts.TestMilliseconds)]
     public async Task TheSearchTool_CountsNone_AndListsTheNearMatchesApart()
     {
         var answer = await new MeshOperations(Mesh).Search($"{Mistyped} namespace:{Folder} scope:descendants")
@@ -43,7 +43,7 @@ public class NearMatchesAreNotCountedAsMatchesTest(ITestOutputHelper output) : M
     }
 
     /// <summary>The shape of every existence check in the platform: a plain request, whose empty answer means "create it".</summary>
-    [Fact(Timeout = 120_000)]
+    [Fact(Timeout = TestTimeouts.TestMilliseconds)]
     public async Task AnExistenceCheck_ThatDidNotAskForNearMatches_StaysEmpty()
     {
         var service = Mesh.ServiceProvider.GetRequiredService<IMeshService>();
