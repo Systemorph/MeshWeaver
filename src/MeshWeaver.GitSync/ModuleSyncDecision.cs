@@ -52,6 +52,12 @@ public sealed record ModuleReading(string Module, string Root, string? ModuleVer
     public string? DeclaredVersion { get; init; }
 
     /// <summary>
+    /// The compiled module the package ships (<c>content.module</c> of its <c>index.json</c>), or null
+    /// for a package that is content only. An INIT property, for the same reason as <see cref="Requires"/>.
+    /// </summary>
+    public string? CompiledModule { get; init; }
+
+    /// <summary>
     /// The module root's floor witness (<c>mesh-floor.lock</c>, <see cref="ModuleFloorWitness"/>), or
     /// null when the tree carries none. An INIT property, for the same reason as <see cref="Requires"/>.
     /// </summary>
@@ -276,6 +282,36 @@ public static class ModuleSyncDecision
             .Select(m => m.Outcome == ModuleSyncOutcomeKind.Declined
                 ? m with { DeclinedUnder = DeclineCondition(m, runningPlatformVersion, newerPlatform, loaded) }
                 : m));
+
+    /// <summary>
+    /// The whole per-module decision an import acts on: <see cref="Decide"/>, then
+    /// <see cref="DeclineUnmetRequirements"/>, then <see cref="HoldUnverifiedFloors"/>. The ONE
+    /// composition, so an older commit is judged exactly as the newest one was. Pure.
+    /// </summary>
+    internal static ImmutableList<ModuleSyncOutcome> Judge(
+        IReadOnlyList<ModuleReading> incoming,
+        IReadOnlyDictionary<string, string>? held,
+        string? runningPlatformVersion,
+        string? newerPlatform,
+        IReadOnlyDictionary<string, LoadedPackageModule> loaded,
+        bool reconcile)
+        => HoldUnverifiedFloors(
+            DeclineUnmetRequirements(
+                Decide(incoming, held, runningPlatformVersion, reconcile), incoming, loaded),
+            incoming, runningPlatformVersion, newerPlatform);
+
+    /// <summary>
+    /// Whether an import held a whole Space for its platform floor alone, so that an older commit may
+    /// fit (MeshWeaver#10258): the Space IS one module, and that module was declined on its floor, declared
+    /// or unverified. Pure.
+    /// </summary>
+    /// <param name="outcomes">The import's per-module outcomes.</param>
+    internal static bool WholeSpaceHeldOnItsFloor(IReadOnlyList<ModuleSyncOutcome> outcomes)
+        => outcomes is [{ Root: "", Outcome: ModuleSyncOutcomeKind.Declined, UnmetRequirement: null }];
+
+    /// <summary>The platform floor the text of a package's <c>index.json</c> declares, or null. Pure.</summary>
+    /// <param name="indexJson">The file's text.</param>
+    internal static string? DeclaredFloor(string indexJson) => ParseContentString(indexJson, "minMeshVersion");
 
     /// <summary>
     /// Decides every module of an incoming tree.
@@ -623,6 +659,7 @@ public static class ModuleSyncDecision
                 {
                     Requires = index is { } requiresJson ? ParseRequires(requiresJson) : [],
                     DeclaredVersion = index is { } versionJson ? ParseContentString(versionJson, "version") : null,
+                    CompiledModule = index is { } moduleJson ? ParseContentString(moduleJson, "module") : null,
                     Witness = witness,
                     TreeVersion = listingIsComplete
                         ? ModuleFloorWitness.TreeVersion(FilesUnder(all, root), f.Content)
