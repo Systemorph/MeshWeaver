@@ -1145,6 +1145,8 @@ public partial class MeshQuery : IMeshQueryCore
             // How many rows of each provider's latest Initial the merged frame leaves out: they used up
             // places under the provider's limit (QueryResultChange.OmittedRows).
             var omittedRows = new int[observables.Count];
+            // The providers whose Initial holds near matches only (QueryResultChange.Approximate).
+            var approximate = new bool[observables.Count];
             var initialCount = 0;
             var initialTarget = observables.Count;
             // Per-provider Initial tracking for the completion guard below.
@@ -1218,6 +1220,18 @@ public partial class MeshQuery : IMeshQueryCore
                         hit.Item is MeshNode node && string.Equals(node.Path, full, StringComparison.Ordinal)));
                 if (initialCount != initialTarget && !resolved)
                     return;
+                // Near matches answer only a query nothing matches: beside a real match they are left out.
+                var matched = providerHits.Where((hits, p) => hits.Count > 0 && !approximate[p]).Any();
+                if (matched)
+                    for (var p = 0; p < providerHits.Length; p++)
+                        if (approximate[p])
+                        {
+                            foreach (var hit in providerHits[p])
+                                if (hit.Item is MeshNode { Path: { Length: > 0 } near })
+                                    initialPaths.Remove(near);
+                            providerHits[p].Clear();
+                            omittedRows[p] = 0;
+                        }
                 foreach (var path in initialPaths)
                     liveItems.Add(path);
                 // Flat concat across providers — no priority shuffle. ClipMergedInitial
@@ -1238,6 +1252,7 @@ public partial class MeshQuery : IMeshQueryCore
                     // "every provider answered".
                     SilentProviders = silentProviders.Count == 0 ? null : silentProviders.ToArray(),
                     Degradations = degradations.Count == 0 ? null : degradations.ToArray(),
+                    Approximate = !matched && approximate.Any(near => near),
                     OmittedRows = omittedRows.Sum(),
                 });
                 if (request.ResolvesPath is not null)
@@ -1282,6 +1297,7 @@ public partial class MeshQuery : IMeshQueryCore
                                 var scores = change.Scores;
                                 var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                                 omittedRows[idx] = 0;
+                                approximate[idx] = change.Approximate;
                                 for (var j = 0; j < change.Items.Count; j++)
                                 {
                                     var item = change.Items[j];
@@ -1294,6 +1310,13 @@ public partial class MeshQuery : IMeshQueryCore
                                         {
                                             var removed = removedBeforeInitial.Contains(node.Path);
                                             var repeated = !own.Add(node.Path);
+                                            // A match replaces a near match of the same row, so the drop
+                                            // of the near matches cannot take the match with it.
+                                            if (!change.Approximate && initialPaths.Contains(node.Path))
+                                                for (var p = 0; p < providerHits.Length; p++)
+                                                    if (approximate[p] && providerHits[p].RemoveAll(hit => hit.Item is MeshNode near
+                                                            && string.Equals(near.Path, node.Path, StringComparison.OrdinalIgnoreCase)) > 0)
+                                                        initialPaths.Remove(node.Path);
                                             if (removed || !initialPaths.Add(node.Path))
                                             {
                                                 // Another provider's copy of the row is no loss.
@@ -1348,7 +1371,7 @@ public partial class MeshQuery : IMeshQueryCore
                                 // forwarded AHEAD of the Initial that every fold treats as a reset.
                                 if (initialCount != initialTarget)
                                 {
-                                    FoldIntoPendingInitial(change, idx, providerHits, initialPaths, initialIdentities, removedBeforeInitial);
+                                    FoldIntoPendingInitial(change, idx, providerHits, approximate, initialPaths, initialIdentities, removedBeforeInitial);
                                     return;
                                 }
                                 if (TryFilterDuplicateLiveChange(change, liveItems, out var filtered))
@@ -1696,6 +1719,7 @@ public partial class MeshQuery : IMeshQueryCore
                 SilentProviders = change.SilentProviders,
                 SnapshotIncomplete = change.SnapshotIncomplete,
                 Degradations = change.Degradations,
+                Approximate = change.Approximate,
                 OmittedRows = change.OmittedRows,
                 Query = change.Query!,
                 Version = change.Version,
@@ -1943,6 +1967,7 @@ public partial class MeshQuery : IMeshQueryCore
         QueryResultChange<T> change,
         int providerIndex,
         List<(T Item, double Score)>[] providerHits,
+        bool[] approximate,
         HashSet<string> initialPaths,
         HashSet<T> initialIdentities,
         HashSet<string> removedBeforeInitial)
@@ -1958,21 +1983,26 @@ public partial class MeshQuery : IMeshQueryCore
                 // storage provider's ProcessBatch emits none), and an Updated must not demote a
                 // ranked hit to 0 — it is the same row, re-read.
                 double? heldScore = null;
-                foreach (var hits in providerHits)
+                var holder = providerIndex;
+                for (var p = 0; p < providerHits.Length; p++)
                 {
+                    var hits = providerHits[p];
                     var at = hits.FindIndex(hit => hit.Item is MeshNode held
                         && string.Equals(held.Path, path, StringComparison.OrdinalIgnoreCase));
                     if (at < 0)
                         continue;
                     heldScore ??= hits[at].Score;
                     hits.RemoveAt(at);
+                    // A provider of near matches brings the newer copy, but the row stays the match it is.
+                    if (approximate[providerIndex] && !approximate[p])
+                        holder = p;
                 }
                 initialPaths.Remove(path);
                 if (change.ChangeType is QueryChangeType.Added or QueryChangeType.Updated)
                 {
                     removedBeforeInitial.Remove(path);
                     initialPaths.Add(path);
-                    providerHits[providerIndex].Add((item, announced ?? heldScore ?? 0.0));
+                    providerHits[holder].Add((item, announced ?? heldScore ?? 0.0));
                 }
                 else if (change.ChangeType == QueryChangeType.Removed)
                     removedBeforeInitial.Add(path);

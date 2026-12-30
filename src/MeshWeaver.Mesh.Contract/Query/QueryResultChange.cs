@@ -184,6 +184,15 @@ public record QueryResultChange<T>
     public IReadOnlyList<string>? Degradations { get; init; }
 
     /// <summary>
+    /// True when no row holds the words of the query as typed and <see cref="Items"/> are near matches: rows that
+    /// hold them with a typing mistake. Only ever set for a request with
+    /// <see cref="MeshWeaver.Mesh.Services.MeshQueryRequest.TolerateTypos"/>. The aggregator never mixes the two: when any provider has
+    /// a row that matches, the near matches of the others are left out. Meaningful on the Initial; live deltas
+    /// leave it false.
+    /// </summary>
+    public bool Approximate { get; init; }
+
+    /// <summary>
     /// How many rows a provider returned that <see cref="Items"/> leaves out, because another row of the
     /// SAME provider has the same path (paths that differ only in case count as the same), or because the
     /// row was removed while the frame was being assembled.

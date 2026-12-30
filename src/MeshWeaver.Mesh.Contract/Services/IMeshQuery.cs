@@ -309,6 +309,17 @@ public record MeshQueryRequest
     public bool Progressive { get; init; }
 
     /// <summary>
+    /// Accepts near matches when NO row holds the words of a free-text query as typed: a provider may then
+    /// answer with rows that hold them with a typing mistake, and marks that answer
+    /// <see cref="QueryResultChange{T}.Approximate"/> (MeshWeaver.Plugins#7187).
+    ///
+    /// <para>🚨 Opt-in because many callers read an empty answer as "there is none" and act on it: create if
+    /// missing, a duplicate check, a link resolution. Only a caller that shows the rows to a person, or reports
+    /// them as near matches, may set it. A provider that does not honour it answers exactly as without it.</para>
+    /// </summary>
+    public bool TolerateTypos { get; init; }
+
+    /// <summary>
     /// Serve this read from the PLATFORM's providers only — never from a module's
     /// <see cref="IMeshQueryProvider"/>. For a platform read that must hold for the process's lifetime
     /// over platform-owned data, such as the account-lock register (<c>AccountLockCatalog</c>).

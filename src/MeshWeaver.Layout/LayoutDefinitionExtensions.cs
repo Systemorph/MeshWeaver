@@ -24,7 +24,7 @@ public static class LayoutDefinitionExtensions
         Func<RenderingContext, bool> context,
         Func<LayoutAreaHost, RenderingContext, IObservable<UiControl?>> generator
     ) =>
-        layout.WithRenderer(context, (a, ctx, s) => a.RenderAreaObservable(ctx, generator.Invoke(a, ctx), s));
+        layout.WithRenderer(context, (a, ctx, s) => a.RenderReopenableArea(ctx, () => generator.Invoke(a, ctx), s));
 
 
     /// <summary>
@@ -73,7 +73,7 @@ public static class LayoutDefinitionExtensions
         Func<LayoutAreaDefinition, LayoutAreaDefinition>? areaDefinition = null
     ) where T : UiControl =>
         layout
-            .WithNamedRenderer(area, (a, ctx, s) => a.RenderAreaObservable(ctx, generator.Invoke(a, ctx), s))
+            .WithNamedRenderer(area, (a, ctx, s) => a.RenderReopenableArea(ctx, () => generator.Invoke(a, ctx), s))
             .WithAreaDefinition(
                 layout.CreateLayoutAreaDefinition(area, areaDefinition, generator)
             );
@@ -110,7 +110,7 @@ public static class LayoutDefinitionExtensions
         // (and the node-page verdict it describes) — the area definition registered above survives.
         layout
             .WithView(area, inner, areaDefinition)
-            .WithNamedRenderer(area, (a, ctx, s) => a.RenderAreaObservable(ctx, decorated.Invoke(a, ctx), s));
+            .WithNamedRenderer(area, (a, ctx, s) => a.RenderReopenableArea(ctx, () => decorated.Invoke(a, ctx), s));
 
     /// <summary>
     /// <see cref="WithDecoratedView{T}(LayoutDefinition, string, Func{LayoutAreaHost, RenderingContext, IObservable{T}}, Func{LayoutAreaHost, RenderingContext, IObservable{T}}, Func{LayoutAreaDefinition, LayoutAreaDefinition})"/>
@@ -132,7 +132,7 @@ public static class LayoutDefinitionExtensions
     ) where T : UiControl? =>
         layout
             .WithView(area, inner, areaDefinition)
-            .WithNamedRenderer(area, (a, ctx, s) => a.RenderAreaObservable(ctx, decorated.Invoke(a, ctx), s));
+            .WithNamedRenderer(area, (a, ctx, s) => a.RenderReopenableArea(ctx, () => decorated.Invoke(a, ctx), s));
 
     /// <summary>
     /// Adds a view to the layout definition with the specified context and observable generator.
