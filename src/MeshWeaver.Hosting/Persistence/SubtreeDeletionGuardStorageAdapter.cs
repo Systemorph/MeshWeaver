@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
@@ -76,6 +77,16 @@ internal sealed class SubtreeDeletionGuardStorageAdapter(
     /// where no teardown can reach it.
     /// </summary>
     private readonly CompositeDisposable _admittedConnections = new();
+
+    /// <summary>The fixed opening of the slow-save Warning, for log queries and tests.</summary>
+    internal const string SlowSavePrefix = "[StoreWrite] slow save";
+
+    /// <summary>
+    /// How long an admitted write may take before the line saying WHERE it spent the time is logged — the
+    /// bound after which its owner logs <c>FLUSH_OUTLIVED_BOUND</c> (MeshWeaver#9572). A reading, never a
+    /// limit: nothing is stopped by it.
+    /// </summary>
+    internal TimeSpan SlowSaveAfter { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <inheritdoc />
     public void Dispose() => _admittedConnections.Dispose();
@@ -217,6 +228,7 @@ internal sealed class SubtreeDeletionGuardStorageAdapter(
         => Observable.Create<T>(observer =>
         {
             var place = new StoreWritePlace();
+            var admittedAt = Stopwatch.GetTimestamp();
             var admission = registry!.AdmitWrite(paths, place);
             foreach (var path in paths)
                 // A write its owner ADMITTED AT COMMIT before the scope opened is let through (#7346):
@@ -242,11 +254,37 @@ internal sealed class SubtreeDeletionGuardStorageAdapter(
                 return Disposable.Empty;
             }
 
-            var outcome = inner.Finally(admission.Dispose).Replay();
+            var outcome = inner.Finally(() =>
+            {
+                admission.Dispose();
+                ReportSlowSave(paths, place, Stopwatch.GetElapsedTime(admittedAt));
+            }).Replay();
             var callerSubscription = outcome.Subscribe(observer);
             outcome.ConnectOwnedBy(_admittedConnections);
             return callerSubscription;
         });
+
+    /// <summary>
+    /// Says which wait a slow save sat in. <c>FLUSH_OUTLIVED_BOUND</c> only says that a save is late; whether
+    /// it queued behind its own subtree, waited for a write slot of the process, sat in the store or in the
+    /// caller's work on the answer had to be guessed (MeshWeaver#9572, #10467).
+    /// </summary>
+    private void ReportSlowSave(IReadOnlyCollection<string> paths, StoreWritePlace place, TimeSpan total)
+    {
+        if (total < SlowSaveAfter || logger is null)
+            return;
+        var waits = place.Waits();
+        var elsewhere = total - waits.Total;
+        logger.NeverThrowing().LogWarning(
+            SlowSavePrefix + " path={Path} nodes={Nodes} total={TotalMs}ms lane={LaneMs}ms slot={SlotMs}ms "
+            + "store={StoreMs}ms after={AfterMs}ms elsewhere={ElsewhereMs}ms — lane: behind other writes of its "
+            + "subtree; slot: all write slots of this process taken; store: in the backend; after: the caller's "
+            + "work on the answer; elsewhere: in no write lane",
+            paths.FirstOrDefault(), paths.Count, Ms(total), Ms(waits.Lane), Ms(waits.Slot), Ms(waits.Store),
+            Ms(waits.After), Ms(elsewhere < TimeSpan.Zero ? TimeSpan.Zero : elsewhere));
+
+        static long Ms(TimeSpan span) => (long)span.TotalMilliseconds;
+    }
 
     /// <inheritdoc />
     public IObservable<MeshNode?> Read(string path, JsonSerializerOptions options)
