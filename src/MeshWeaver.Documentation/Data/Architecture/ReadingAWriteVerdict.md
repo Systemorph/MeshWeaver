@@ -295,7 +295,9 @@ Three things about that shape are load-bearing:
   *is* the owner's stream going away, which is what the code means; it is the code the writer
   auto-retries (bounded — `MaxOwnerDisposingReenqueues`), and a re-enqueue re-runs the update lambda
   against the **fresh** state and re-diffs, so a merge that did commit before the stream ended becomes a
-  no-op. "Fate unknown, safe to retry" is the honest verdict — and because the timeout verdict stays
+  no-op. (Once a later write of the same queue has started, the re-enqueue sends the first patch again
+  instead, tied to the version it was based on — [The Node Stream Cache](../MeshNodeStreamCache), #9206.)
+  "Fate unknown, safe to retry" is the honest verdict — and because the timeout verdict stays
   `Unknown`, the two are separable by `Code`.
 - 🚨 **The completion arm stands aside when the OWNER is shutting down** (`hub.IsShuttingDown`, passed
   to `ArmPatchAckWatcher` as `ownerIsShuttingDown`). An owner hub's teardown completes the very same
