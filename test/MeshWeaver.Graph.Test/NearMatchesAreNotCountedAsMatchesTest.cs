@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using MeshWeaver.AI;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
+using MeshWeaver.Hosting.Persistence.Query;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -54,26 +56,69 @@ public class NearMatchesAreNotCountedAsMatchesTest(ITestOutputHelper output) : M
         change.Approximate.Should().BeFalse();
     }
 
-    /// <summary>A store that honours <see cref="MeshQueryRequest.TolerateTypos"/> for the mistyped word.</summary>
-    private sealed class TypoTolerantStore : IMeshQueryProvider
+    /// <summary>
+    /// Near matches answer only a query nothing matches: alone they arrive marked. Beside a row of another provider
+    /// that does match they are left out, whichever provider answers first; what the near provider left out of its own
+    /// answer is not counted then, and a row both name is kept as the match it is.
+    /// </summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NearMatches_AreMarked_AndNeverMixedWithAMatch(bool anotherMatches, bool matchFirst)
     {
-        public string Name => nameof(TypoTolerantStore);
+        var near = new FixedAnswer("near", true, "a/both", "a/near", "a/near");
+        var other = anotherMatches ? new FixedAnswer("other", false, "b/match", "a/both") : new FixedAnswer("other", false);
+
+        var change = await ((IMeshQueryCore)new MeshQuery(matchFirst ? [other, near] : [near, other], Mesh))
+            .Query<MeshNode>(new MeshQueryRequest { Query = $"{Mistyped} partitions:all", TolerateTypos = true }, Mesh.JsonSerializerOptions)
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
+
+        change.Items.Select(n => n.Path).Order(StringComparer.Ordinal).Should().Equal("a/both", anotherMatches ? "b/match" : "a/near");
+        change.Approximate.Should().Be(!anotherMatches);
+        change.OmittedRows.Should().Be(anotherMatches ? 0 : 1);
+    }
+
+    /// <summary>A store that honours <see cref="MeshQueryRequest.TolerateTypos"/> for the mistyped word.</summary>
+    private sealed class TypoTolerantStore : AnsweringProvider
+    {
+        public override string Name => nameof(TypoTolerantStore);
+
+        public override IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
+        {
+            var near = request.TolerateTypos && request.Query.Contains(Mistyped, StringComparison.Ordinal);
+            return Answer<T>(request, near, near ? [$"{Folder}/Recycle"] : []);
+        }
+    }
+
+    private sealed class FixedAnswer(string name, bool approximate, params string[] paths) : AnsweringProvider
+    {
+        public override string Name => name;
+
+        public override IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
+            => Answer<T>(request, approximate, paths);
+    }
+
+    private abstract class AnsweringProvider : IMeshQueryProvider
+    {
+        public abstract string Name { get; }
 
         public bool Matches(IReadOnlyList<string> queryNamespaces) => true;
 
-        public IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options)
-        {
-            var near = request.TolerateTypos && request.Query.Contains(Mistyped, StringComparison.Ordinal);
-            var row = new MeshNode("Recycle", Folder) { Name = "Recycle", NodeType = "Markdown", State = MeshNodeState.Active };
-            return Observable.Return(new QueryResultChange<T>
+        public abstract IObservable<QueryResultChange<T>> Query<T>(MeshQueryRequest request, JsonSerializerOptions options);
+
+        protected static IObservable<QueryResultChange<T>> Answer<T>(MeshQueryRequest request, bool approximate, string[] paths)
+            => Observable.Return(new QueryResultChange<T>
             {
                 ChangeType = QueryChangeType.Initial,
-                Items = near && row is T typed ? [typed] : [],
-                Approximate = near,
+                Items = paths.Select(MeshNode.FromPath)
+                    .Select(node => node with { Name = node.Id, NodeType = "Markdown", State = MeshNodeState.Active })
+                    .OfType<T>().ToList(),
+                Approximate = approximate,
                 Query = new QueryParser().Parse(request.Query),
                 Timestamp = DateTimeOffset.UtcNow,
             });
-        }
 
         public IObservable<IReadOnlyCollection<QueryResult>> Query(MeshQueryRequest request, JsonSerializerOptions options)
             => Observable.Return<IReadOnlyCollection<QueryResult>>([]);

@@ -1230,6 +1230,7 @@ public partial class MeshQuery : IMeshQueryCore
                                 if (hit.Item is MeshNode { Path: { Length: > 0 } near })
                                     initialPaths.Remove(near);
                             providerHits[p].Clear();
+                            omittedRows[p] = 0;
                         }
                 foreach (var path in initialPaths)
                     liveItems.Add(path);
@@ -1309,6 +1310,13 @@ public partial class MeshQuery : IMeshQueryCore
                                         {
                                             var removed = removedBeforeInitial.Contains(node.Path);
                                             var repeated = !own.Add(node.Path);
+                                            // A match replaces a near match of the same row, so the drop
+                                            // of the near matches cannot take the match with it.
+                                            if (!change.Approximate && initialPaths.Contains(node.Path))
+                                                for (var p = 0; p < providerHits.Length; p++)
+                                                    if (approximate[p] && providerHits[p].RemoveAll(hit => hit.Item is MeshNode near
+                                                            && string.Equals(near.Path, node.Path, StringComparison.OrdinalIgnoreCase)) > 0)
+                                                        initialPaths.Remove(node.Path);
                                             if (removed || !initialPaths.Add(node.Path))
                                             {
                                                 // Another provider's copy of the row is no loss.
