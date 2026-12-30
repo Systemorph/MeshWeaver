@@ -176,6 +176,44 @@ public class LifecycleRequestsAlwaysReachAVerdictTest(ITestOutputHelper output) 
         (await StoredAt(source, ct)).Should().NotBeNull("a copy never touches its source");
     }
 
+    /// <summary>
+    /// #10467: a subtree copy that ran out of time named at most ten outstanding targets and neither how
+    /// many there were nor how many had been written, so "one leg stopped it" and "it was writing, too
+    /// slowly" read the same. The verdict now says how far it got, and when.
+    /// </summary>
+    [Fact(Timeout = 60000)]
+    [ExpectsTimeoutTerminal(TimeoutTerminalKinds.LifecycleStalled,
+        "the copy's and its target creates' verdict deadlines answering stalled validators are the behaviour under test")]
+    public async Task ACopyOfASubtreeThatRunsOutOfTime_SaysHowManyWereWritten_AndHowManyWereNot()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var source = await Seed("copy-tree", ct);
+        var target = NewPath("copy-tree-target");
+        // Fourteen children: two are written, twelve never answer.
+        for (var i = 0; i < 14; i++)
+        {
+            await NodeFactory.CreateNode(Markdown($"{source}/c{i:00}"))
+                .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
+            if (i >= 2)
+                silent.Silence($"{target}/c{i:00}");
+        }
+
+        var response = await ObserveNodeOperation(new CopyNodeRequest(source, target))
+            .Select(d => d.Message)
+            .Do(r => Output.WriteLine($"COPY {source} -> {target}: success={r.Success} error={r.Error}"))
+            .Should().Within(Window).Emit(
+                "a subtree copy whose creates stall must be answered inside the budget",
+                cancellationToken: ct);
+
+        response.Success.Should().BeFalse();
+        response.Written.Should().HaveCount(3, "the root and two children were written");
+        response.Error.Should().Contain("3 of 15 written, the first at ",
+            "the verdict says how far the copy got, not only what is missing");
+        response.Error.Should().Contain($"{target}/c02", "the outstanding targets are still named");
+        response.Error.Should().Contain($"{target}/c11 and 2 more",
+            "a list cut at ten says how many it left out");
+    }
+
     [Fact(Timeout = 60000)]
     [ExpectsTimeoutTerminal(TimeoutTerminalKinds.LifecycleStalled,
         "the move's, its copy's and the target create's verdict deadlines answering a stalled validator are the behaviour under test")]
