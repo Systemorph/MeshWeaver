@@ -2880,6 +2880,12 @@ jobs:
       if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
       run: python3 .github/scripts/check-bundle-static-assets.py --self-test
 
+    # What a bundle records it was built WITH (MeshWeaver.Plugins#7184). Run here because only core's own
+    # tree can say that a named builder directory was renamed.
+    - name: "A changed module builder moves the bundle's recorded inputs (self-test)"
+      if: ${{ !cancelled() && steps.ready.outputs.ok == 'true' }}   # an independent guard REPORTS; only a PREREQUISITE masks it (#4784)
+      run: python3 .github/scripts/module-builder-inputs.py --self-test
+
     # The module-pack lane's two size guards (Plugins main run 42641639266: Gmail and Mail packed at
     # ~33.4 MB, refused by the registry with 413). The first stops a dependent bundle re-shipping
     # the modules its package REQUIRES — what their own contexts serve; the second measures every
