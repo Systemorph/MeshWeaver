@@ -1245,8 +1245,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // The same frame where the caller opens the read again (#10488, see IsRefusedRead): there this
         // host DOES bring the content back itself. Never without that: it would promise what nobody does.
         if (AreaErrorClassifier.IsHubDisposalRace(ex) || reopens)
-            return new MarkdownControl(
-                $"**{this.Localize("error.areaReconnecting")}**\n\n{this.Localize("error.areaReconnectingHint")}")
+            return new MarkdownControl(ReconnectingMarkdown())
             {
                 Id = AreaFrameClassifier.HubRecyclingId
             };
@@ -1636,21 +1635,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         IObservable<T> feed, string? area, string dataId, Action<T> onNext, out Exception? synchronousFault)
     {
         var latch = new FeedFaultLatch();
-        var opens = 0;
-        Exception? lastRefusal = null;
-        var replays = 0;
-        // Both are called in turn for each fault, inside the re-open's serialized error arm.
-        bool Reopens(Exception ex)
-        {
-            replays = ReferenceEquals(ex, lastRefusal) ? replays + 1 : 0;
-            lastRefusal = ex;
-            return IsRefusedRead(ex) && replays < MaxReplaysOfOneRefusal;
-        }
-        var subscription = OwnFeed(AreaStreamReopen.ReopenOnDeadlineMiss(
-                () => opens++ == 0 ? feed : OpenAsViewer(() => feed),
-                isDeadlineMiss: Reopens,
-                minInterval: reopenOptions.NextInterval(),
-                onReopen: (ex, wait) =>
+        var subscription = OwnFeed(ReopenFeed(feed, null, (ex, wait) =>
                 {
                     if (!latch.TryClaimForSubscriber(ex))
                         AwaitFeed(ex, area, dataId, wait);
@@ -1667,6 +1652,55 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         synchronousFault = latch.CloseSubscribePhase();
         return subscription;
     }
+
+    /// <summary>The one re-open of a feed: the rules of <see cref="IsRefusedRead"/> and the replay bound.</summary>
+    private IObservable<T> ReopenFeed<T>(
+        IObservable<T> first, Func<IObservable<T>>? reopen, Action<Exception, TimeSpan> onReopen)
+        => Observable.Defer(() =>
+        {
+            var opens = 0;
+            Exception? lastRefusal = null;
+            var replays = 0;
+            return AreaStreamReopen.ReopenOnDeadlineMiss(
+                () => opens++ == 0 ? first : OpenAsViewer(reopen ?? (() => first)),
+                isDeadlineMiss: ex =>
+                {
+                    replays = ReferenceEquals(ex, lastRefusal) ? replays + 1 : 0;
+                    lastRefusal = ex;
+                    return IsRefusedRead(ex) && replays < MaxReplaysOfOneRefusal;
+                },
+                minInterval: reopenOptions.NextInterval(),
+                onReopen: onReopen);
+        });
+
+    /// <summary>
+    /// The re-open for a feed that shows its own texts in its data slot (<c>BindMarkdown</c>,
+    /// <c>BindGrid</c>, <c>$Data</c>): it needs no frame over the control. Put the loading value AFTER
+    /// this call, so that a new open does not write it over data that is shown.
+    /// </summary>
+    /// <param name="feed">The feed as it was opened first.</param>
+    /// <param name="area">The area that shows it, for the log.</param>
+    /// <param name="dataId">The data slot, for the log.</param>
+    /// <param name="showReconnecting">Writes the reconnecting text; called only while the feed has
+    /// delivered nothing, so data that is shown stays.</param>
+    /// <param name="reopen">Opens the feed anew; <c>null</c> subscribes <paramref name="feed"/> again.</param>
+    internal IObservable<T> ReopenFeed<T>(IObservable<T> feed, string area, string dataId,
+        Action showReconnecting, Func<IObservable<T>>? reopen = null)
+        => Observable.Defer(() =>
+        {
+            var delivered = false;
+            return ReopenFeed(feed, reopen, (ex, wait) =>
+                {
+                    LogFeedReopen(ex, area, dataId, wait);
+                    if (!delivered && !Hub.IsServiceScopeDisposed())
+                        showReconnecting();
+                })
+                .Do(_ => delivered = true);
+        });
+
+    /// <summary>The reconnecting text as Markdown.</summary>
+    internal string ReconnectingMarkdown()
+        => $"**{this.Localize("error.areaReconnecting")}**\n\n{this.Localize("error.areaReconnectingHint")}";
 
     /// <summary>
     /// How often one and the same refusal may be replayed before the feed counts as ended. The node

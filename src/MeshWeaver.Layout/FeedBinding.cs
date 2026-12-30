@@ -32,9 +32,10 @@ public static class FeedBinding
         => new MarkdownControl(new JsonPointerReference(LayoutAreaReference.GetDataPointer(id)))
             .WithBuildup((host, context, store) =>
             {
-                host.RegisterForDisposal(context.Area, host.OwnFeed(markdown
-                    .StartWithInline(loading)
+                host.RegisterForDisposal(context.Area, host.OwnFeed(host
+                    .ReopenFeed(markdown, context.Area, id, () => host.UpdateData(id, host.ReconnectingMarkdown()))
                     .DistinctUntilChanged()
+                    .StartWithInline(loading)
                     .Subscribe(
                         value => host.UpdateData(id, value),
                         ex =>
