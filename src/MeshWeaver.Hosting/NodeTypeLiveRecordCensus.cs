@@ -125,6 +125,24 @@ public sealed record NodeTypeLiveRecordCensus(
         ImmutableDictionary<string, string>.Empty;
 
     /// <summary>
+    /// The partitions with at least one NodeType record that is NOT settled for this replica: the other
+    /// half of <see cref="SettledPartitions"/>. A partition in neither holds no NodeType record at all.
+    /// </summary>
+    public ImmutableHashSet<string> UnsettledPartitions { get; init; } =
+        ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The stamp of a partition's NodeType records: its entry in <see cref="SettledPartitions"/>, empty
+    /// when the partition holds no NodeType record (nothing there can be unsettled, #9874), and
+    /// <c>null</c> while one of its records is unsettled.
+    /// </summary>
+    /// <param name="partition">The partition, which is also the package id.</param>
+    public string? SettledStampOf(string partition)
+        => SettledPartitions.TryGetValue(partition, out var stamp) ? stamp
+            : UnsettledPartitions.Contains(partition) ? null
+            : string.Empty;
+
+    /// <summary>
     /// How many distinct (identity, partition) groups the detail names before the rest are counted —
     /// bounded so a mesh whose every record is foreign cannot turn the health body into a listing.
     /// </summary>
@@ -269,6 +287,10 @@ public sealed record NodeTypeLiveRecordCensus(
                     g => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                         string.Join('\n', g.Select(b => b.Build).Order(StringComparer.Ordinal))))),
                     StringComparer.OrdinalIgnoreCase),
+            UnsettledPartitions = builds
+                .Where(b => b.Build is null)
+                .Select(b => b.Partition)
+                .ToImmutableHashSet(StringComparer.OrdinalIgnoreCase),
         };
     }
 
