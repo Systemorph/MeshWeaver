@@ -95,23 +95,27 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         return (path, _held[path] = new HeldFlush());
     }
 
+    /// <summary>The first value of a signal that ends; a fault after that is written to the output.</summary>
+    private async Task<T> Answer<T>(IObservable<T> signal, CancellationToken ct = default) =>
+        (await signal.Take(1).ObserveCompletion(ex => Output.WriteLine($"late fault: {ex.Message}"), ct))!;
+
     private Task<Notification<MeshNode>> Save(string path, Func<MeshNode, MeshNode> change) =>
-        Mesh.ServiceProvider.GetRequiredService<AccessService>()
+        Answer(Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => Mesh.GetWorkspace().GetMeshNodeStream(path).Update(change))
-            .Take(1).Materialize().Take(1).ToTask();
+            .Take(1).Materialize());
 
     private static Func<MeshNode, MeshNode> Name(string name) => n => n with { Name = name };
 
     private Task<MeshNode?> Stored(string path) =>
-        Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>().Read(path, Mesh.JsonSerializerOptions).FirstAsync().ToTask();
+        Answer(Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>().Read(path, Mesh.JsonSerializerOptions));
 
-    private Task<MeshNode?> Owned(string path) => Mesh.ServiceProvider.GetRequiredService<AccessService>()
-        .RunAsSystem(() => Mesh.GetMeshNode(path)).FirstAsync().ToTask();
+    private Task<MeshNode?> Owned(string path) => Answer(Mesh.ServiceProvider.GetRequiredService<AccessService>()
+        .RunAsSystem(() => Mesh.GetMeshNode(path)));
 
-    private static Task Reached(HeldFlush flush, CancellationToken ct) => flush.Reached.ToTask(ct).WaitAsync(TestTimeouts.Convergence, ct);
+    private Task Reached(HeldFlush flush, CancellationToken ct) => Answer(flush.Reached, ct).WaitAsync(TestTimeouts.Convergence, ct);
 
-    private static async Task<bool> AnsweredWithin(Task save, TimeSpan window, CancellationToken ct)
-        => await Task.WhenAny(save, Task.Delay(window, ct)) == save;
+    private Task<bool> AnsweredWithin(Task save, TimeSpan window, CancellationToken ct)
+        => Answer(save.ToObservable().Select(_ => true).Merge(Observable.Timer(window).Select(_ => false)), ct);
 
     private static void ShouldNotBeRepeated(Notification<MeshNode> answer)
     {
@@ -183,11 +187,10 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         var (path, flush) = await NewNode(ct);
         var first = Save(path, Name("first"));
         await Reached(flush, ct);
-        var patch = Mesh.ServiceProvider.GetRequiredService<AccessService>()
+        var patch = Answer(Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => GetClient().Observe<PatchDataResponse>(
                 new PatchDataRequest(new MeshNodeReference(), new RawJson("{\"name\":\"first\"}")),
-                o => o.WithTarget(new Address(path))))
-            .FirstAsync().ToTask(ct);
+                o => o.WithTarget(new Address(path)))), ct);
         (await AnsweredWithin(patch, TimeSpan.FromSeconds(2), ct)).Should().BeFalse("the storage write still runs");
         flush.End(stored ? null : new InvalidOperationException("the store refused the write"));
         (await patch.WaitAsync(TodaysLimit, ct)).Message.Success.Should().Be(stored);
