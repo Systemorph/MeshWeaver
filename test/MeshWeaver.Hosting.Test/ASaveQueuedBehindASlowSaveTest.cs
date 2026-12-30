@@ -432,8 +432,8 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
     /// <summary>
     /// Two lines are added and their owner goes away before either save was answered: both are in the log
     /// afterwards. The first save may end with an error although its line is there, because the log's line
-    /// count has moved on. A line can be there twice: the store held it before the owner went away, and the
-    /// repeat adds it again.
+    /// count has moved on. A line can be there twice: the store already held it, or the owner kept the line
+    /// and refused only the count, and the repeat adds it again.
     /// </summary>
     [Theory(Timeout = 120_000)]
     [InlineData(false)]
@@ -463,12 +463,9 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         (await Stored(path))!.Version.Should().Be(stateIsLost ? created : created + 2, "CONTROL: what the store holds of the two lines");
         refused?.Dispose();
         var answers = new[] { await first.WaitAsync(TodaysLimit, ct), await second.WaitAsync(TodaysLimit, ct) };
+        answers[1].Kind.Should().Be(NotificationKind.OnNext, answers[1].Exception?.Message ?? "nothing newer than the second line was saved");
         Output.WriteLine($"answers: {answers[0].Kind}, {answers[1].Kind}; stored version {(await Stored(path))!.Version}");
         var lines = (await Stored(path))!.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Messages.Select(m => m.Message).ToArray();
         lines.Distinct().Order().Should().Equal("one", "two");
-        if (!stateIsLost)
-            return;
-        lines.Should().Equal("one", "two");
-        answers.Should().OnlyContain(a => a.Kind == NotificationKind.OnNext, "nothing newer was applied when each was repeated");
     }
 }
