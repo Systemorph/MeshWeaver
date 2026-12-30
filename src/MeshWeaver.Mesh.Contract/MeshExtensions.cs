@@ -941,6 +941,7 @@ public static class MeshExtensions
         private ImmutableHashSet<string> issued = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
         private ImmutableDictionary<string, TimeSpan> landed =
             ImmutableDictionary.Create<string, TimeSpan>(StringComparer.OrdinalIgnoreCase);
+        private ImmutableHashSet<string> failed = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
         private MeshWeaver.Mesh.Threading.CopyCreates? creates;
 
         /// <summary>The copy's creates: those that have not started are withdrawn when the deadline fires.</summary>
@@ -956,6 +957,9 @@ public static class MeshExtensions
             ImmutableInterlocked.Update(ref landed, writes => writes.SetItem(path, at));
         }
 
+        /// <summary>One target write was answered with a failure. The operation goes on with the others.</summary>
+        public void Failed(string path) => ImmutableInterlocked.Update(ref failed, paths => paths.Add(path));
+
         private string Describe()
         {
             var current = System.Threading.Volatile.Read(ref stage);
@@ -965,16 +969,18 @@ public static class MeshExtensions
             // First the decision, then the counts: after GiveUp no further write starts, so what was asked
             // for and had not started is final. `landed` is read last, and a write that landed in between
             // counts as written, not as running. Every planned write is in exactly one of the groups.
+            // `failed` is read before GiveUp: a withdrawn write is answered with a failure too.
+            var refused = System.Threading.Volatile.Read(ref failed);
             var givenUp = creates?.GiveUp();
             var asked = System.Threading.Volatile.Read(ref issued);
             var neverIssued = total - asked.Count;
             var written = System.Threading.Volatile.Read(ref landed);
-            var unanswered = asked.Where(p => !written.ContainsKey(p)).ToImmutableArray();
+            var unanswered = asked.Where(p => !written.ContainsKey(p) && !refused.Contains(p)).ToImmutableArray();
             var running = unanswered.Where(p => givenUp?.Started.Contains(p) != false).ToImmutableArray();
             var withdrawn = unanswered.Except(running)
                 .Select(p => (Path: p, Stage: givenUp?.Withdrawn.GetValueOrDefault(p) ?? "not begun"))
                 .ToImmutableArray();
-            return $"{current} ({DescribeWrites(total, written.Values.ToImmutableArray(), running, withdrawn, neverIssued)})";
+            return $"{current} ({DescribeWrites(total, written.Values.ToImmutableArray(), running, withdrawn, neverIssued, refused)})";
         }
 
         public IObservable<T> StalledVerdict<T>() => Observable.Defer(() =>
@@ -995,10 +1001,12 @@ public static class MeshExtensions
     /// <param name="running">The target paths whose write had started and has not been answered.</param>
     /// <param name="withdrawn">The target paths that were withdrawn, each with the stage it was waiting at.</param>
     /// <param name="neverIssued">How many writes the copy had not even asked for yet.</param>
+    /// <param name="failed">The target paths whose write was answered with a failure before the deadline.</param>
     /// <returns>The sentence part the stalled verdict puts in parentheses behind its stage.</returns>
     internal static string DescribeWrites(
         int planned, IReadOnlyCollection<TimeSpan> landed, IReadOnlyCollection<string> running,
-        IReadOnlyCollection<(string Path, string Stage)> withdrawn, int neverIssued)
+        IReadOnlyCollection<(string Path, string Stage)> withdrawn, int neverIssued,
+        IReadOnlyCollection<string> failed)
     {
         const int named = 10;
         var progress = landed.Count == 0
@@ -1017,7 +1025,11 @@ public static class MeshExtensions
         var taken = notWritten == 0
             ? ""
             : $"; {notWritten} withdrawn before they started and not written ({string.Join("; ", stages)})";
-        return $"{progress}{writing}{taken}";
+        var moreFailed = failed.Count > named ? $" and {failed.Count - named} more" : "";
+        var failures = failed.Count == 0
+            ? ""
+            : $"; {failed.Count} failed: {string.Join(", ", failed.Order(StringComparer.Ordinal).Take(named))}{moreFailed}";
+        return $"{progress}{failures}{writing}{taken}";
     }
 
     /// <summary>
@@ -11932,7 +11944,7 @@ public static class MeshExtensions
             return Observable.Defer(() =>
             {
                 copyProgress.Issued(retargeted.Path);
-                return create;
+                return create.Do(_ => { }, _ => copyProgress.Failed(retargeted.Path));
             });
         }
 

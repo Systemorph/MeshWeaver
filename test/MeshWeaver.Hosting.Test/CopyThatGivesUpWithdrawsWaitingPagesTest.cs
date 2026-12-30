@@ -163,6 +163,31 @@ public class CopyThatGivesUpWithdrawsWaitingPagesTest(ITestOutputHelper output) 
         answer.Error.Should().NotContain("withdrawn", "nothing was waiting: the page was being written");
     }
 
+    /// <summary>
+    /// A page the target refuses does not end the copy: the other pages go on. When the deadline then
+    /// fires, the refused page has its own verdict and is neither withdrawn nor being written.
+    /// </summary>
+    [Fact(Timeout = 120000)]
+    [ExpectsTimeoutTerminal(TimeoutTerminalKinds.LifecycleStalled, Because)]
+    public async Task APageRefusedBeforeTheCopyGivesUp_IsNamedAsFailed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var source = await SeedTree("refused", TooMany, ct);
+        var target = NewPath("refused-target");
+        var taken = $"{target}/p05";
+        await CreatePage(taken, ct);
+        SlowTree(target, TooMany, InsertCost);
+
+        var answer = await Copy(source, target).Should().Within(Window)
+            .Emit("the copy answers at its deadline", cancellationToken: ct);
+        Output.WriteLine(answer.Error ?? "(no error)");
+        answer.Success.Should().BeFalse();
+        answer.Error.Should().Contain("; 1 failed: " + taken, "the page was refused before the copy gave up");
+
+        var stored = await StoredWhenTheStoreIsIdle(target, TooMany, ct);
+        AssertEveryRowIsAccountedFor(answer, stored.Where(n => n.Path != taken).ToList());
+    }
+
     /// <summary>The control: a slow copy that fits into its budget is not touched.</summary>
     [Fact(Timeout = 120000)]
     public async Task ASlowCopyThatFitsIntoItsBudget_Succeeds()
@@ -191,16 +216,17 @@ public class CopyThatGivesUpWithdrawsWaitingPagesTest(ITestOutputHelper output) 
                 .Select(i => (Path: $"p/{i}", Turn: registry.TurnFor(group.Id, $"p/{i}", new StoreWriteTurn())))
                 .ToArray();
             var started = new bool[turns.Length];
-            CopyGivenUp? givenUp = null;
             Parallel.Invoke(
-                () => givenUp = group.GiveUp(),
+                () => group.GiveUp(),
                 () =>
                 {
                     for (var i = 0; i < turns.Length; i++)
                         started[i] = turns[i].Turn?.TryStart() == true;
                 });
+            // Decided once: asking again answers what the raced call decided.
+            var givenUp = group.GiveUp();
             for (var i = 0; i < turns.Length; i++)
-                givenUp!.Started.Contains(turns[i].Path).Should().Be(started[i]);
+                givenUp.Started.Contains(turns[i].Path).Should().Be(started[i]);
             registry.Close(group);
             registry.TurnFor(group.Id, "p/late", new StoreWriteTurn())?.TryStart()
                 .Should().BeFalse("a create that arrives after its copy has answered must not write");
@@ -216,7 +242,7 @@ public class CopyThatGivesUpWithdrawsWaitingPagesTest(ITestOutputHelper output) 
                 "a page that is at the target was counted as written, or named as still being written");
 
         // A withdrawn page answers at once; the verdict must count it all the same.
-        (Count(@"(\d+) of \d+ written") + Count(@"(\d+) still being written") + Count(@"(\d+) withdrawn before they started"))
+        (Count(@"(\d+) of \d+ written") + Count(@"(\d+) still being written") + Count(@"(\d+) withdrawn before they started") + Count(@"(\d+) failed: "))
             .Should().Be(Count(@"\d+ of (\d+) written"), "every planned page is in exactly one group: " + answer.Error);
 
         int Count(string pattern)
@@ -255,8 +281,7 @@ public class CopyThatGivesUpWithdrawsWaitingPagesTest(ITestOutputHelper output) 
         => await Tree(root, pages)
             .Select(p => ((IStorageAdapter)_store).Read(p, Mesh.JsonSerializerOptions).DefaultIfEmpty(null).Take(1))
             .Concat()
-            .Where(n => n is not null)
-            .Select(n => n!)
+            .SelectMany(n => n is null ? Observable.Empty<MeshNode>() : Observable.Return(n))
             .ToList()
             .Select(l => (IReadOnlyList<MeshNode>)l.ToImmutableList())
             .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
@@ -267,15 +292,18 @@ public class CopyThatGivesUpWithdrawsWaitingPagesTest(ITestOutputHelper output) 
     {
         var root = NewPath(prefix);
         foreach (var path in Tree(root, pages))
-            await NodeFactory.CreateNode(MeshNode.FromPath(path) with
-                {
-                    Name = path.Split('/')[^1],
-                    NodeType = "Markdown",
-                    State = MeshNodeState.Active,
-                })
-                .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
+            await CreatePage(path, ct);
         return root;
     }
+
+    private async Task CreatePage(string path, CancellationToken ct)
+        => await NodeFactory.CreateNode(MeshNode.FromPath(path) with
+            {
+                Name = path.Split('/')[^1],
+                NodeType = "Markdown",
+                State = MeshNodeState.Active,
+            })
+            .Should().Within(TestTimeouts.Convergence).Emit(cancellationToken: ct);
 
     /// <inheritdoc />
     public override async ValueTask DisposeAsync()

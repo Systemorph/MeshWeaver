@@ -739,6 +739,9 @@ copy's creates now carry the copy's group (`CreateNodeRequest.CopyGroup`, resolv
   admission, queued in the store's lane or still on its way to its handler. It never writes;
 - a create that **is writing** finishes, and what it writes stays. The answer names it under "still being
   written", because it is given at the deadline and does not wait for that write;
+- a create that had already been **answered with a failure** (a page the target refuses, say) is named
+  under "failed". It does not end the copy: every create runs to its own verdict (#6951), so only the
+  deadline can leave creates in flight;
 - starting and being withdrawn are decided under one lock (`CopyCreateTurn`), so no create is both.
 
 No budget changed. A withdrawn create logs no Error line of its own; the copy's line carries the stage
