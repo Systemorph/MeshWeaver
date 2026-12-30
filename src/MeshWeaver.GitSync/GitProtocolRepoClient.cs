@@ -417,6 +417,11 @@ public sealed class GitProtocolRepoClient(
         => octokit.IsAncestor(repositoryUrl, ancestorSha, descendantRef, accessToken);
 
     /// <inheritdoc />
+    public IObservable<IReadOnlyList<string>> ListCommitsTouching(
+        string repositoryUrl, string filePath, string headSha, string accessToken)
+        => octokit.ListCommitsTouching(repositoryUrl, filePath, headSha, accessToken);
+
+    /// <inheritdoc />
     public IObservable<GitHubBranchResult> CreateBranch(GitHubCreateBranchRequest request)
         => octokit.CreateBranch(request);
 

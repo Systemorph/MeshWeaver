@@ -403,6 +403,18 @@ public sealed class OctokitGitHubRepoClient(
             });
     }
 
+    /// <inheritdoc />
+    /// <remarks><c>GET /repos/{owner}/{repo}/commits?sha=…&amp;path=…</c>, one page of 30.</remarks>
+    public IObservable<IReadOnlyList<string>> ListCommitsTouching(
+        string repositoryUrl, string filePath, string headSha, string accessToken)
+    {
+        var (owner, repo) = ParseRepoUrl(repositoryUrl);
+        return Call<ImmutableList<GitHubWireCommitRow>>(HttpMethod.Get,
+                $"{RepoPath(owner, repo)}/commits?sha={GitHubRestApi.Escape(headSha)}"
+                + $"&path={GitHubRestApi.Escape(filePath)}&per_page=30", accessToken)
+            .Select(rows => (IReadOnlyList<string>)rows.Select(r => r.Sha).ToImmutableList());
+    }
+
     /// <summary><c>GET /repos/{owner}/{repo}/compare/{base}...{head}</c> — one response, never
     /// paginated (the <see cref="CompareFileCap"/> reasoning depends on that). Both refs are
     /// URL-encoded whole, a branch's <c>/</c> included, as Octokit encoded them.</summary>

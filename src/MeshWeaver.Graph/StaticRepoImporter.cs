@@ -48,6 +48,14 @@ public sealed record StaticRepoImportResult(string Partition, string Fingerprint
     public bool Yielded => Outcome is SupersededOutcome or OrderUnknownOutcome;
 
     /// <summary>
+    /// The commit whose content this import landed when that is NOT the one it was asked for: the
+    /// newest commit was held for its platform floor, and this older one fits (MeshWeaver#10258).
+    /// <see cref="DeclinedModules"/> and <see cref="UnverifiedFloorModules"/> then describe the held
+    /// commit. Null otherwise.
+    /// </summary>
+    public string? FittingCommitSha { get; init; }
+
+    /// <summary>
     /// The node paths this import actually WROTE (created or updated) — skipped-unchanged, claimed,
     /// preserved and failed nodes are absent. What a caller derives its recompile set from: only a
     /// node that really landed can leave a NodeType's assembly stale (an unchanged re-import writes

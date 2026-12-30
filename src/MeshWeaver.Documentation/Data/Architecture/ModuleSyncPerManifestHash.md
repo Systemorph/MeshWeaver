@@ -188,6 +188,41 @@ land had its hash recorded, the next attempt would read it as unchanged and the 
 permanent. A declined module keeps the hash it had. The first import after this change has no hashes
 recorded, so every module syncs.
 
+### The newest commit is held: the newest one that fits (#10258)
+
+Only the newest commit used to be judged. A package that changes almost daily could therefore stay at an
+old version for as long as the platform lagged: its newest commit needed a newer platform, or was not
+stamped yet, on every push, although versions in between fitted. Measured on 2026-12-25: a package last
+synced on 2026-12-16 was held at a commit that needed `4.0.16875`, while an earlier one with a valid stamp
+for `4.0.16849` would have fitted the running `4.0.16883`.
+
+When rule 1 or 2b holds a Space that is one module, the same import now looks for an older commit
+(`GitHubSyncService.LandNewestFittingCommit`):
+
+- **Candidates** are the commits that changed the package's `mesh-floor.lock`, newest first, at most
+  30. Those are the commits that stamp a floor.
+- **It fits** when its floor is stamped for exactly its sources and met by the running platform, and the
+  rules above, read again for that commit, let it sync.
+- **A commit that cannot be judged** (its `index.json` is missing, say) is passed over with a warning. When
+  GitHub itself does not answer (rate limit, server error, no connection), the search stops, nothing
+  older is taken, and the next pass searches again.
+- 🚨 **Never backwards.** It must contain the commit this Space landed last and the commit an import last
+  *began* to write (`LastWriteCommitSha`, stamped before the first write). The second one covers an import
+  that failed part of the way, or whose process ended. Both are read again right before the import. A
+  record that does not show what was written gets no older commit until its next import has landed.
+- **The record** names the landed commit as the baseline. The verdict about the newest commit stays as
+  well (`LastAttemptedCommitSha`, `LastAttemptDeclinedUnder`), so the triggers don't read it again until
+  its condition changes.
+
+What it leaves as it was: a package with a **compiled module** still waits. The registry serves only a
+module's newest version, so its sources would run ahead of the module. A Space that carries several
+modules, a first import, a forced import and a reconcile don't look for an older commit either.
+
+Two processes on different platforms can still import at the same moment, as they could before. The later
+write wins, and the next pass of the process on the newer platform imports the newest commit again.
+
+Pinned by `TheNewestFittingCommitLandsTest` and `AContentCommitDescribesTheMeshTest`.
+
 ### A dependency floor the loaded build does not meet (#6067)
 
 **Measured 2026-10-04 on the control instance.** Hosting 1.56 declared `requires: ["AI@^1.21.0"]`.

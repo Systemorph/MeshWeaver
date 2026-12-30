@@ -134,7 +134,8 @@ the name its layer is titled with — a sidecar a later publisher adds lands wit
 change), checks `_complete` against what landed, and only then renames the staging directory
 into place as `<root>/<identity>/<source>/`, so the pre-warm sees the publication whole or not at
 all. An absent tag is an unsealed publication: one log line, nothing written for that source,
-exit 0 — the pre-warm compiles that source as it does today. Any other failure — a denied pull,
+exit 0 — the pre-warm compiles that source as it does today. A source the instance's licence does not
+cover is skipped the same way, with a warning. Any other failure — a refused credential,
 a network error, a listed bundle that did not land — exits 1 and holds the pod, because a fetch
 that could not complete must never read as "no bundles".
 
@@ -144,9 +145,11 @@ not cover: the token is issued, but it carries no pull right, and the registry h
 both. It says the same for a repository that does not exist. The init container therefore asks for
 `plugins/releases`, which every accepted key may read, and names the refusal `NOT GRANTED` or
 `CREDENTIAL REFUSED`; `OciRegistryClient` says "not granted" when the realm issued a bearer the
-registry then refused. Either way the fetch exits 1. So `bundles.sources` lists only sources the
-instance's licence covers whole (`<Source>/*` without a plan), and never `meshweaver-content`,
-which the portal image already carries.
+registry then refused. `NOT GRANTED` skips that source and the pod starts: the registry's answer is
+complete, and a package never holds the platform's roll (policy
+`platform-rolls-independently-of-packages`). `CREDENTIAL REFUSED` exits 1.
+`bundles.sources` still lists only sources the instance's licence covers whole (`<Source>/*` without a
+plan), and never `meshweaver-content`, which the portal image already carries.
 
 The script's ConfigMap is hashed into the pod template, so an edit to it rolls the
 pods as an image change would.

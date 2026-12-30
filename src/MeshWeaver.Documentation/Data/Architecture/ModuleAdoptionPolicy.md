@@ -114,7 +114,7 @@ the pack-time lint's parity oracle.
 | Source content: an update (`PackageUpdateReconciler`, `CatalogLayoutAreas.InstallOrUpdate`) | Held before any file is fetched. The installed version keeps running. The install record carries `heldUpdate` (*"held: 1.16.0 needs platform ≥ 3.0.0-ci.9494, updates when the platform rolls to it"*), and the update applies on the first reconcile after the platform rolls. A record already at the candidate's hash is not held: re-landing what is already there replaces nothing. |
 | Source content: a fresh install (`InstallOrUpdate`, `PackageInstaller.Install`) | Refused with `PackagePlatformFloorException`, which names both versions. Nothing is fetched or written. |
 | Source content: any other caller of the installer over an EXISTING record (a maintenance `RefreshModules`) | Refused the same way unless it re-installs the content already recorded (`AllowedOverExistingRecord`, 2026-10-04). Before, an existing record waved any version through. |
-| GitSync (`ModuleSyncDecision`) | That one module is declined through the same `PlatformFloor` decision. Its siblings still sync. |
+| GitSync (`ModuleSyncDecision`) | That one module is declined through the same `PlatformFloor` decision. Its siblings still sync. A Space that is one content-only package takes the newest older commit that fits. |
 | Prebuilt adoption (`PrebuiltAdoptionPolicy`) | Declined through the same decision, and the content compiles instead. This path used to hold a private SemVer copy, which kept the 2026-09-07 trap live. |
 
 The self-update roll gate (`ReleaseAvailability`) is unchanged, and no roll waits on a floor.
@@ -182,13 +182,16 @@ running version, the version that keeps running, and what unblocks it.
   2. route it to triage as a **blocking** `Hosting/TriageItem`, keyed on (deployment, package,
      held version, floor), so that a re-send updates the same item.
 
-### Phase 2 (not done)
+### Phase 2 (partly done)
 
 - The **registry retains older versions with their floors**. Today it serves only the head and one
   fallback.
 - Installers pick the **newest version whose floor is satisfied**, instead of holding the head.
   That completes *"normally we attempt to install latest"*: latest *satisfiable*.
 - GitSync resolves the **newest satisfiable commit** of a module, instead of only declining the head.
+  **Done for a package without a compiled module** (MeshWeaver#10258): see
+  [Module Sync Per Manifest Hash](../ModuleSyncPerManifestHash) → *The newest commit is held*. A package
+  with a compiled module needs the registry half first.
 
 ## What "loads" means
 
