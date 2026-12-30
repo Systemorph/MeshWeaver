@@ -455,8 +455,8 @@ def self_test() -> int:
            sorted(tags_for(real, "3.1.10050", "main-cd.yml", job="promote", repository="mw-plugin-test", line="main3"))
            == ["main3"]
            and "latest" not in tags_for(real, "3.1.10050", "main-cd.yml", job="arm", line="main3")
-           and tags_for(real, "3.1.10050", "main-cd.yml", job="control-promote", repository="memex-control",
-                        line="main3") == ["main3"])
+           and tags_for(real, "3.1.10050", "main-cd.yml", job="control-first", repository="memex-control",
+                        line="main3") == ["3-latest", "3.1-latest", "main3"])
     expect("a run of the default line is never handed `main3`",
            "main3" not in tags_for(real, "3.1.10050", "main-cd.yml", job="promote", repository="memex-portal-ai"))
     expect("the line pointers do not depend on the line (they separate by MAJOR); only `latest` does",
@@ -497,9 +497,10 @@ def self_test() -> int:
            any("`line`" in p for p in validate({**real, "channels": [{**real["channels"][0], "line": " "}]})))
     expect("bindings hold together: promote does NOT write `latest` to the portal",
            tags_for(real, "3.1.10050", "main-cd.yml", job="promote", repository="memex-portal-ai") == ["main"])
-    expect("bindings hold together: promote writes no `main` to memex-control (control-promote does)",
+    expect("bindings hold together: promote and control-promote write no `main` to memex-control (control-first does, #10485)",
            tags_for(real, "3.1.10050", "main-cd.yml", job="promote", repository="memex-control") == []
-           and tags_for(real, "3.1.10050", "main-cd.yml", job="control-promote", repository="memex-control") == ["main"])
+           and tags_for(real, "3.1.10050", "main-cd.yml", job="control-promote", repository="memex-control") == []
+           and "main" in tags_for(real, "3.1.10050", "main-cd.yml", job="control-first", repository="memex-control"))
     expect("release.yml mirrors the tester's `latest` on every release",
            tags_for(real, "3.1.0", "release.yml", repository="mw-plugin-test") == ["latest"])
     expect("release.yml moves NO portal/migration `latest` for a SemVer set (CD's arm already did; it could only go backwards)",
@@ -513,8 +514,8 @@ def self_test() -> int:
     expect("release.yml never moves the portal's or the migration's `latest`, in either notation",
            all("latest" not in tags_for(real, v, "release.yml", repository=r)
                for v in ("3.0.0-ci.8080", "3.1.0") for r in ("memex-portal-ai", "memex-migration")))
-    expect("control-first moves the line pointers on memex-control only",
-           sorted(tags_for(real, "3.1.10050", "main-cd.yml", job="control-first")) == ["3-latest", "3.1-latest"]
+    expect("control-first moves the line's label and pointers, on memex-control only",
+           sorted(tags_for(real, "3.1.10050", "main-cd.yml", job="control-first")) == ["3-latest", "3.1-latest", "main"]
            and tags_for(real, "3.1.10050", "main-cd.yml", job="control-first", repository="memex-portal-ai") == [])
     # The tester carries the armed set's LINE pointers (a matched channel with the portal) but never
     # `latest` from arm — its `latest` is promote's, following promoted sets (MW_TEST_IMAGE).
