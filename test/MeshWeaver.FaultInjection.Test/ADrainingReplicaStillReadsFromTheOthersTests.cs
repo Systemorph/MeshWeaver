@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Orleans;
 using MeshWeaver.Hosting.Orleans.Test;
+using MeshWeaver.Mesh;
 using Microsoft.Extensions.DependencyInjection;
 using Orleans.Runtime;
 using Xunit;
