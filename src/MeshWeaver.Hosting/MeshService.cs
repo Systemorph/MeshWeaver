@@ -5,6 +5,7 @@ using MeshWeaver.Markdown;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -190,9 +191,11 @@ internal sealed class MeshService(
         // (prod 2026-06-18: System compile/import writes posted as Anonymous → the Doc/_Policy
         // Create=false cap denied them → activities never landed → phantom-path NotFound storm.)
         var captured = CaptureContext();
+        // The copy this create is part of, if any — ambient while the copy composes it (#10467).
+        var copyGroup = CopyCreates.CurrentId;
         return RequireSubscribe(Observable.Defer(() =>
         {
-            var request = new CreateNodeRequest(node);
+            var request = new CreateNodeRequest(node) { CopyGroup = copyGroup };
             if (string.IsNullOrEmpty(request.CreatedBy)
                 && captured?.ObjectId is { Length: > 0 } callerId)
                 request = request with { CreatedBy = callerId };
