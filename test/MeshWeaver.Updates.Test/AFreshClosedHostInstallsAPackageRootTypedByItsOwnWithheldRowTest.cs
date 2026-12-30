@@ -9,6 +9,7 @@ using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.PluginCatalog;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace MeshWeaver.Updates.Test;
@@ -70,24 +71,72 @@ public class AFreshClosedHostInstallsAPackageRootTypedByItsOwnWithheldRowTest(IT
             ["description"] = "The package's own catalog type — a row a closed type set does not hold.",
         }));
 
-    [Fact(Timeout = 180_000)]
-    public async Task ARootTypedByThePackagesOwnWithheldNodeType_IsInstalled_NotRefused()
-    {
-        TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+    /// <summary>An ordinary node of the package, typed by <paramref name="nodeType"/>.</summary>
+    private PackageFile Instance(string id, string nodeType) => new($"{package}/{id}.json",
+        NodeJson(id, package, nodeType, new Dictionary<string, object> { ["note"] = id }));
 
-        var outcome = await PackageInstaller
-            .Install(Mesh, Manifest, new[] { SelfTypedRoot(), CatalogTypeRow() }, "fresh")
+    private IObservable<(Exception? Failure, InstallResult? Installed)> Install(params PackageFile[] files) =>
+        PackageInstaller.Install(Mesh, Manifest, files, "fresh")
             .Take(1)
             .Select(result => (Failure: (Exception?)null, Installed: (InstallResult?)result))
             .Catch<(Exception? Failure, InstallResult? Installed), Exception>(failure =>
-                Observable.Return((Failure: (Exception?)failure, Installed: (InstallResult?)null)))
-            .Timeout(Budget);
+                Observable.Return((Failure: (Exception?)failure, Installed: (InstallResult?)null)));
+
+    private IObservable<MeshNode?> Stored(string path) =>
+        Mesh.ServiceProvider.GetRequiredService<IStorageAdapter>()
+            .Read(path, Mesh.JsonSerializerOptions).Take(1).DefaultIfEmpty(null);
+
+    [Fact(Timeout = 180_000)]
+    public async Task ARootTypedByThePackagesOwnWithheldNodeType_IsInstalled_NotRefused()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var files = new[] { SelfTypedRoot(), CatalogTypeRow(), Instance("Entry", $"{package}/Catalog") };
+
+        var outcome = await Install(files).Should().Within(Budget).Emit("the install answers", ct);
 
         Assert.True(outcome.Failure is null,
             "a fresh closed host must install a package whose root is typed by the package's own NodeType row "
             + "(the row itself is withheld, as the closed type set requires), but the install failed with "
             + $"{outcome.Failure?.GetType().Name}: {outcome.Failure?.Message}");
-        Assert.True(outcome.Installed is { Written: > 0 },
-            "the install must have written the package's nodes, the root among them");
+        var root = await Stored(package).Should().Within(Budget).Emit("the root is read", ct);
+        Assert.Equal($"{package}/Catalog", root?.NodeType);
+        var entry = await Stored($"{package}/Entry").Should().Within(Budget).Emit("the instance is read", ct);
+        Assert.Equal($"{package}/Catalog", entry?.NodeType);
+        var row = await Stored($"{package}/Catalog").Should().Within(Budget).Emit("the type row is read", ct);
+        Assert.True(row is null, "the closed type set still holds no NodeType definition row");
+
+        var again = await Install(files).Should().Within(Budget).Emit("the second install answers", ct);
+        Assert.True(again is { Failure: null, Installed.Written: 0 },
+            $"installing the same package again must write nothing, but it answered {again}");
+    }
+
+    /// <summary>
+    /// Only the package's OWN type is admitted. A type of another package is refused although this
+    /// package ships a withheld type too, and so is a type nobody declares, on the root and on an instance.
+    /// </summary>
+    [Theory(Timeout = 180_000)]
+    [InlineData("AnotherPackage/Catalog", true)]
+    [InlineData("AnotherPackage/Catalog", false)]
+    [InlineData("NobodyDeclaresThis", true)]
+    [InlineData("NobodyDeclaresThis", false)]
+    public async Task ATypeThePackageDoesNotShip_StaysRefused(string foreignType, bool onTheRoot)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var files = onTheRoot
+            ? new[]
+            {
+                new PackageFile($"{package}/index.json", NodeJson(package, "", foreignType,
+                    new Dictionary<string, object> { ["note"] = "typed by a type this package does not ship" })),
+                CatalogTypeRow(),
+            }
+            : [SelfTypedRoot(), CatalogTypeRow(), Instance("Stray", foreignType)];
+
+        var outcome = await Install(files).Should().Within(Budget).Emit("the install answers", ct);
+
+        var refusal = Assert.IsType<NodeTypeNotRegisteredException>(outcome.Failure);
+        Assert.Contains(foreignType, refusal.TypeNames);
+        var stray = onTheRoot ? package : $"{package}/Stray";
+        var stored = await Stored(stray).Should().Within(Budget).Emit("the refused node is read", ct);
+        Assert.True(stored?.NodeType != foreignType, $"'{stray}' must not be stored as '{foreignType}'");
     }
 }
