@@ -2049,19 +2049,21 @@ internal class StorageAdapterMeshQueryProvider : IMeshQueryProvider, IMeshQueryC
                             initialDone = true;
                         }
 
-                        // Push backlog through the same serialised pipeline
-                        // rather than running a parallel RunQuery that would race
-                        // the first live batch — a backlog of N costs one read.
+                        // The backlog goes through the same serialised pipeline, never a parallel
+                        // RunQuery that would race the first live batch — and as ONE trigger. All of
+                        // it arrived before this run starts, so one run reads everything it announced.
+                        // 🚨 One entry at a time did NOT fold (MeshWeaver#10462): over a store that
+                        // answers inline each run is finished before the next entry is pushed, so a
+                        // backlog of N cost N full reads.
+                        // It still re-runs once: the first read may have missed what arrived meanwhile.
                         if (backlog.Length > 0)
                         {
                             Scheduler.Default.Schedule(() =>
                             {
-                                foreach (var n in backlog)
-                                {
-                                    if (disposables.IsDisposed) return;
-                                    try { changeBuffer.OnNext(n); }
-                                    catch (ObjectDisposedException) { return; }
-                                }
+                                if (disposables.IsDisposed) return;
+                                // The values are never read, only that there is one (#1250).
+                                try { changeBuffer.OnNext(backlog[^1]); }
+                                catch (ObjectDisposedException) { }
                             });
                         }
                     },

@@ -213,7 +213,12 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
     {
         public bool Measured => measured;
         public bool Last { get; set; }
+        public Action Dropped { get; set; } = () => { };
     }
+
+    /// <summary>Called for each frame dropped because it wrote again what this permission input already
+    /// held (<see cref="SyncedQueryFold.WritesNothingNew"/>). Set before <c>StreamUpdates</c>; counting only.</summary>
+    public Action OnRepeatDropped { set => _repeat.Dropped = value; }
 
     // Synchronous side-channel for synthetic Removed events pushed by the
     // delete handler (see <see cref="NotifyDeleted"/>). Merged into the per-query
@@ -472,7 +477,17 @@ public sealed record SyncedQueryMeshNodes : VirtualTypeSource<MeshNode>
             .Scan(SyncedQueryFold.Seed(seenInitial: queryCore == null), (state, change) =>
             {
                 if (repeat.Measured)
+                {
+                    // A permission input written again with the data it already had is no change: it is
+                    // dropped here, where the store's re-read arrives, so no reader re-decides on it
+                    // (MeshWeaver#10462). What may be dropped is stated on WritesNothingNew.
+                    if (SyncedQueryFold.WritesNothingNew(state, change))
+                    {
+                        repeat.Dropped();
+                        return state;
+                    }
                     repeat.Last = SyncedQueryFold.Repeats(state, change);
+                }
                 return SyncedQueryFold.Apply(state, change);
             })
             .Where(state => state.SeenInitial)
@@ -593,6 +608,50 @@ internal static class SyncedQueryFold
         return true;
     }
 
+    /// <summary>
+    /// Whether <paramref name="change"/> may be dropped from a permission input because it changes nothing a
+    /// reader of the input could see (MeshWeaver#10462).
+    ///
+    /// <para>The permission decision (<c>PermissionEvaluator</c>, <c>RoleResolution</c>,
+    /// <c>AccessAssignmentGuard</c>, <c>AccountLocks</c>, <c>GrantRule</c>) reads a node's address, type and
+    /// content. This compares more than that: EVERY value of the node except <c>Version</c>,
+    /// <c>LastModified</c> and <c>LastModifiedBy</c>, which every write moves, so a value the decision starts
+    /// to read is covered without a change here. <c>PermissionRepeatTest</c> fails if the decision
+    /// starts to read one of those three or the runtime-only wiring.</para>
+    ///
+    /// <para>🔒 Never dropped: an Initial or Reset (it is an ANSWER, even an identical or empty one), a
+    /// Removed, any frame before the first answer, and a frame that cannot be compared. Errors do not pass
+    /// through this fold at all.</para>
+    /// </summary>
+    /// <param name="state">The state before the frame.</param>
+    /// <param name="change">The frame.</param>
+    /// <returns>True only when every row of an Added or Updated frame is held already, unchanged.</returns>
+    internal static bool WritesNothingNew(State state, QueryResultChange<MeshNode> change)
+    {
+        if (!state.SeenInitial || change.ChangeType is not (QueryChangeType.Added or QueryChangeType.Updated))
+            return false;
+        for (var i = 0; i < change.Items.Count; i++)
+        {
+            var node = change.Items[i];
+            var path = node.Path;
+            // A row without an address cannot be compared, so the frame passes.
+            if (string.IsNullOrEmpty(path))
+                return false;
+            if (!state.Dict.TryGetValue(path, out var held)
+                || held.IsDefinitionOnly != node.IsDefinitionOnly
+                || held with { Content = null } != node with
+                {
+                    Content = null,
+                    Version = held.Version,
+                    LastModified = held.LastModified,
+                    LastModifiedBy = held.LastModifiedBy,
+                }
+                || !SameContent(held.Content, node.Content))
+                return false;
+        }
+        return true;
+    }
+
     private static bool SameContent(object? held, object? next)
     {
         try
@@ -603,8 +662,8 @@ internal static class SyncedQueryFold
         }
         catch (Exception)
         {
-            // Only a count rests on this. A content that cannot be compared (its JSON document was disposed,
-            // its own equality threw) is counted as a change; thrown from here it would end the query.
+            // A content that cannot be compared (its JSON document was disposed, its own equality threw)
+            // is a change: it is passed on and counted as one. Thrown from here it would end the query.
             return false;
         }
     }

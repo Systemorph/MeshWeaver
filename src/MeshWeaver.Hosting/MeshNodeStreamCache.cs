@@ -4550,7 +4550,10 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                         cacheHub.GetWorkspace(), id, queries, WellKnownUsers.System,
                         platformProvidersOnly: SecurityQueries.IsPlatformProvidersOnly(id));
                     if (foldInput is not null)
+                    {
                         foldInput.Source = typeSource;
+                        typeSource.OnRepeatDropped = _readRechecks.RepeatDropped;
+                    }
                     // 🚨 A FRAME NOBODY ANSWERED IS NOT AN ANSWER, SO IT MUST NOT BE THE CACHED ONE
                     // (MeshWeaver#4557). `MeshQuery` counts a provider that completes without an
                     // Initial as an EMPTY Initial — deliberately, because the alternative starved
