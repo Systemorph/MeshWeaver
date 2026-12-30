@@ -75,7 +75,7 @@ def declared(repo: Path) -> list[str]:
     inputs = config.get("builderInputs", []) if isinstance(config, dict) else None
     if not isinstance(inputs, list) or not all(isinstance(x, str) and x.strip() for x in inputs):
         raise ValueError(f"{path}: \"builderInputs\" must be a list of paths")
-    return sorted(set(inputs))
+    return sorted({Path(x).as_posix() for x in inputs})   # one spelling per path, as gen-manifests reads them
 
 
 def compute(platform: Path, repo: Path) -> tuple[str, dict]:
@@ -131,6 +131,9 @@ def self_test() -> int:
         check("a changed declared input must move the hash", compute(platform, repo)[0] != first)
         (repo / "src/Shelf/Shelf.csproj").write_text("1")
         check("the hash must return with its inputs", compute(platform, repo)[0] == first)
+
+        (repo / CONFIG).write_text(json.dumps({"builderInputs": ["./src//Shelf", "src/Shelf"]}))
+        check("another spelling of the same declared path must not move the hash", compute(platform, repo)[0] == first)
 
         (repo / CONFIG).unlink()
         check("a repository that declares nothing still gets a hash", len(compute(platform, repo)[0]) == 64)

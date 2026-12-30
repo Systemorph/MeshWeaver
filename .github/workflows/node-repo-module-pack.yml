@@ -4009,7 +4009,9 @@ jobs:
           builder=()
           : > "$RUNNER_TEMP/builder-inputs.sha256"
           tool_help="$(dotnet "$RUNNER_TEMP/pack-tool/MeshWeaver.Plugin.Build.dll" module-pack --help 2>&1 || true)"
-          if [[ "$tool_help" != *"--builder-inputs"* ]]; then
+          if [[ "$tool_help" != *"usage:"*"module-pack"* ]]; then
+            echo "::warning title=Builder inputs not recorded::the module packer did not print its help, so it probably cannot start: ${tool_help:0:300}"
+          elif [[ "$tool_help" != *"--builder-inputs"* ]]; then
             echo "::notice title=Builder inputs not recorded::the module packer of platform $PLATFORM_REF predates --builder-inputs; these bundles do not state what they were built with"
           else
             builder_inputs="$(python3 build-logic/.github/scripts/module-builder-inputs.py --platform meshweaver --repo .)"
