@@ -3557,7 +3557,7 @@ jobs:
     needs: [gate, portal-image, portal-image-mirror, migration-image, plugin-test-image, core-tests-image, core-tests-image-mirror]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25   # one pass took 5.5 to 8 min; a put-back in phase B writes every floating tag again (#10494)
     permissions:
       contents: read
       id-token: write
