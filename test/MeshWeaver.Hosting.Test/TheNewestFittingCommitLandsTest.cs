@@ -80,7 +80,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         await Import(CommitC, ct);
 
-        (await SourceText(ct)).Should().Contain(CodeB, "B is the newest commit whose floor is stamped and met");
+        (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB, "B is the newest commit whose floor is stamped and met");
         var config = await Config(ct);
         config.LastSyncCommitSha.Should().Be(CommitB);
         config.LastAttemptedCommitSha.Should().Be(CommitC);
@@ -107,7 +107,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         await Import(CommitD, ct);
 
-        (await SourceText(ct)).Should().Contain(CodeB);
+        (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB);
         (await Config(ct)).LastSyncCommitSha.Should().Be(CommitB);
     }
 
@@ -123,7 +123,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         await Import(CommitD, ct);
 
-        (await SourceText(ct)).Should().Contain(CodeB, "C has no index.json, and B fits");
+        (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB, "C has no index.json, and B fits");
         (await Config(ct)).LastSyncCommitSha.Should().Be(CommitB);
     }
 
@@ -150,7 +150,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         repoClient.NotAnswering = null;
         await Import(CommitD, ct);
         (await SourceTextWhen(t => t.Contains(CodeC), ct)).Should().Contain(CodeC);
-        config = await ConfigWhenOrCurrent(c => c.LastSyncCommitSha == CommitC, ct);
+        config = await Config(ct);
         config.LastSyncCommitSha.Should().Be(CommitC);
         config.LastSyncNote.Should().NotContain("could not be read", "the search got its answer");
     }
@@ -176,7 +176,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         repoClient.FetchedOnlyOnce = null;
         await Import(CommitC, ct);
         (await SourceTextWhen(t => t.Contains(CodeB), ct)).Should().Contain(CodeB);
-        config = await ConfigWhenOrCurrent(c => c.LastSyncCommitSha == CommitB, ct);
+        config = await Config(ct);
         config.LastSyncCommitSha.Should().Be(CommitB);
         config.LastSyncNote.Should().NotContain("did not finish");
     }
@@ -257,14 +257,19 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
     private async Task Import(string commit, CancellationToken ct)
     {
+        attemptedFrom = DateTimeOffset.UtcNow;
         await Sync.ReimportAtCommit(Space, commit, UserId).Timeout(TestTimeouts.CrossSilo).Await(ct);
         attempted = commit;
     }
 
     private string attempted = "";
+    private DateTimeOffset attemptedFrom;
 
+    /// <summary>The record the last <see cref="Import"/> left. The read answers from a copy that can still
+    /// be the previous one just after the write, and a second import of the same commit leaves the same
+    /// commit there, so the time of the attempt decides.</summary>
     private Task<GitHubSyncConfig> Config(CancellationToken ct)
-        => ConfigWhenOrCurrent(c => c.LastAttemptedCommitSha == attempted, ct);
+        => ConfigWhenOrCurrent(c => c.LastAttemptedCommitSha == attempted && c.LastSyncAttemptAt >= attemptedFrom, ct);
 
     private static IReadOnlyList<RepoFile> Stamped(string code, string floor = Floor, string? module = null)
         => Tree(code, StampOf(code, floor, module), floor, module);
