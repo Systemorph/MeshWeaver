@@ -34,7 +34,26 @@ public class AContentCommitDescribesTheMeshTest
     [InlineData("Held", null, null, null, "c1")]      // no attempt ran
     [InlineData("Imported", null, "c2", null, null)]  // something else was left undone
     [InlineData("Failed", null, "c2", null, null)]
+    [InlineData("Declined", null, "c2", null, "c1")]          // held for its floor: nothing was written
+    [InlineData("RequirementUnmet", null, "c2", null, "c1")]  // held for a dependency: nothing was written
     public void EveryConclusion_LeavesTheRightContentCommit(
         string outcome, string? seen, string? attempted, string? content, string? expected)
         => GitHubSyncService.ContentCommitAfter("c1", outcome, seen, attempted, content).Should().Be(expected);
+
+    /// <summary>What an older commit must contain before it may be imported in place of a held one
+    /// (MeshWeaver#10258). An empty answer means that nothing may be.</summary>
+    [Theory]
+    [InlineData("a", null, "a", "a")]        // the last attempt is what the mesh holds
+    [InlineData("a", "a", "h", "a")]
+    [InlineData("a", "c", "h", "a,c")]       // an import of c began to write and did not land whole
+    [InlineData("a", null, "h", "")]         // an old record that does not show what was written since
+    [InlineData(null, "c", "c", "")]         // nothing ever landed
+    public void AnOlderCommit_MustContainEverythingTheMeshWasGiven(
+        string? baseline, string? written, string? attempted, string expected)
+        => string.Join(",", GitHubSyncService.MustContain(new GitHubSyncConfig
+        {
+            LastSyncCommitSha = baseline,
+            LastWriteCommitSha = written,
+            LastAttemptedCommitSha = attempted,
+        })).Should().Be(expected);
 }

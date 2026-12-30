@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Reactive;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -442,7 +443,8 @@ public sealed class GitHubSyncService
     public IObservable<StaticRepoImportResult> ReimportAtCommit(
         string spacePath, string commitish, string userId, string? sourceId = null,
         Action<string, LogLevel>? progress = null, bool force = false)
-        => ReimportAtCommitCore(spacePath, commitish, userId, sourceId, progress, force, reconcile: false);
+        => ReimportAtCommitCore(spacePath, commitish, userId, sourceId, progress, force, reconcile: false,
+            mayLandAnOlderCommit: true);
 
     /// <summary>
     /// <see cref="ReimportAtCommit"/> with the RECONCILE switch
@@ -456,11 +458,12 @@ public sealed class GitHubSyncService
     public IObservable<StaticRepoImportResult> ReconcileAtCommit(
         string spacePath, string commitish, string userId, string? sourceId = null,
         Action<string, LogLevel>? progress = null)
-        => ReimportAtCommitCore(spacePath, commitish, userId, sourceId, progress, force: false, reconcile: true);
+        => ReimportAtCommitCore(spacePath, commitish, userId, sourceId, progress, force: false, reconcile: true,
+            mayLandAnOlderCommit: false);
 
     private IObservable<StaticRepoImportResult> ReimportAtCommitCore(
         string spacePath, string commitish, string userId, string? sourceId,
-        Action<string, LogLevel>? progress, bool force, bool reconcile)
+        Action<string, LogLevel>? progress, bool force, bool reconcile, bool mayLandAnOlderCommit)
     {
         if (policy.PartitionRefusal(spacePath) is { } policyRefusal)
             return Observable.Throw<StaticRepoImportResult>(policyRefusal.ToException());
@@ -512,7 +515,8 @@ public sealed class GitHubSyncService
                         // A source that already retired its deleted folder under THIS configuration
                         // stays retired on later commits, whose diff from the retirement commit is
                         // empty — the one fact the git proof cannot re-derive (SourceRetirement).
-                        previouslyRetired: IsRetiredUnderCurrentConfig(config))
+                        previouslyRetired: IsRetiredUnderCurrentConfig(config),
+                        beforeWrite: sha => RecordWriteBegins(spacePath, sourceId, sha))
                     // 🚨 A REFUSAL IS A CONCLUSION, AND EVERY CONCLUSION RECORDS ITSELF (#3581).
                     // The empty-subdirectory refusal below was the one branch that escaped that
                     // rule: it logged, it threw, and it wrote NOTHING to the config node — so from
@@ -575,6 +579,15 @@ public sealed class GitHubSyncService
                             ? Observable.Return(x)
                             : hub.ReleaseAffectedNodeTypes(changed, progress).Select(_ => x);
                     })
+                    // The newest commit is held for its platform floor: land the newest older one that
+                    // fits (policy package-min-mesh-version, MeshWeaver#10258), BEFORE the verdict about
+                    // the newest is recorded, so the record ends with both facts.
+                    .SelectMany(x => (mayLandAnOlderCommit && !force
+                                      && ModuleSyncDecision.WholeSpaceHeldOnItsFloor(x.Modules)
+                            ? LandNewestFittingCommit(
+                                spacePath, sourceId, userId, config, repoUrl, x.CommitSha, token, progress)
+                            : Observable.Return(FittingCommit.None))
+                        .Select(fitting => (x.Result, x.CommitSha, x.Hold, x.Modules, Fitting: fitting)))
                     // 🚨 Only advance the last-sync baseline when the mesh is now IN SYNC with the repo.
                     // A two-way import that PRESERVED server-newer nodes leaves the mesh AHEAD of the repo
                     // (those edits aren't committed back yet); advancing LastSyncedAt would move the
@@ -645,7 +658,8 @@ public sealed class GitHubSyncService
                                 // wait for their bundle — both are drift the sync cannot close by
                                 // itself, stated where the settings tab and the status surface read
                                 // it rather than only in the activity log.
-                                note: Notes(RetiredNote(x.Result), PartitionListNote(x.Result), HeldNote(x.Result), BundleHeldNote(x.Hold), ModuleDeclinedNote(x.Modules)),
+                                note: Notes(RetiredNote(x.Result), PartitionListNote(x.Result), HeldNote(x.Result), BundleHeldNote(x.Hold), ModuleDeclinedNote(x.Modules),
+                                    x.Fitting.Note),
                                 // 🚨 #3945 — the SECOND, weaker pointer, and the whole reason it is
                                 // a second one. "We have already looked at exactly these bytes" is
                                 // not "the mesh holds this commit", and one field answering both is
@@ -668,7 +682,10 @@ public sealed class GitHubSyncService
                                 // either. When the declines are the ONLY thing keeping this verdict
                                 // from being final, the condition they wait for is recorded, and the
                                 // triggers skip this commit until it changes (or the repo moves).
-                                attemptDeclinedUnder: FinalButForTheList(x.Result) && anyDeclined
+                                // …except when an older commit was imported instead and did not finish,
+                                // or the search for one got no answer: then the next pass has something
+                                // to do.
+                                attemptDeclinedUnder: FinalButForTheList(x.Result) && anyDeclined && x.Fitting.Settled
                                     ? ModuleSyncDecision.AttemptDeclineCondition(x.Modules)
                                     : null,
                                 attemptListGap: FinalButForTheList(x.Result) ? x.Result.PartitionListGap : null,
@@ -686,12 +703,198 @@ public sealed class GitHubSyncService
                                 // later must never be read as unchanged against a hash recorded
                                 // before it left.
                                 modules: x.Modules,
-                                moduleVersions: landed ? ModuleSyncDecision.Recorded(x.Modules) : null)
+                                // An older commit that landed instead has recorded its own hashes.
+                                moduleVersions: landed && x.Fitting.Result is null
+                                    ? ModuleSyncDecision.Recorded(x.Modules)
+                                    : null)
                             .Do(_ => RecordModuleCensus(spacePath, x.Modules))
-                            .Select(_ => x.Result);
+                            .Select(_ => x.Fitting.Result is { } fitted
+                                ? fitted with
+                                {
+                                    FittingCommitSha = x.Fitting.CommitSha,
+                                    DeclinedModules = x.Result.DeclinedModules,
+                                    UnverifiedFloorModules = x.Result.UnverifiedFloorModules,
+                                    UnverifiedFloorAvailablePlatform = x.Result.UnverifiedFloorAvailablePlatform,
+                                }
+                                : x.Result);
                     });
             });
         });
+    }
+
+    /// <summary>What came of looking for an older commit that fits (<see cref="LandNewestFittingCommit"/>).</summary>
+    /// <param name="CommitSha">The commit that was imported, or null when none was.</param>
+    /// <param name="Result">Its import's result, or null when none ran to a result.</param>
+    /// <param name="Settled">False when an import began and did not finish, or GitHub did not answer the
+    /// search, so a retry has something to do.</param>
+    private sealed record FittingCommit(string? CommitSha, StaticRepoImportResult? Result, bool Settled)
+    {
+        public static readonly FittingCommit None = new(null, null, true);
+
+        /// <summary>The sentence for <see cref="GitHubSyncConfig.LastSyncNote"/>, or null.</summary>
+        public string? Note => Result is null ? null
+            : $"Until then this Space takes {Short(CommitSha)}, the newest commit whose platform floor is stamped "
+              + $"and met here ({Result.Outcome})";
+    }
+
+    /// <summary>
+    /// The commits an older one must contain before it may be imported in place of a held one: the
+    /// baseline, and what an import last began to write. Empty — import nothing — when the source has no
+    /// baseline, when its last attempt read another configuration, or when nothing shows whether
+    /// content newer than the baseline was written (a record from before
+    /// <see cref="GitHubSyncConfig.LastWriteCommitSha"/>, unless its last attempt is what the mesh holds). Pure.
+    /// </summary>
+    /// <param name="config">The source's config.</param>
+    internal static ImmutableList<string> MustContain(GitHubSyncConfig config)
+        => config.LastSyncCommitSha is { Length: > 0 } baseline
+           && !AttemptedUnderAnotherConfig(config)
+           && LastWriteOf(config) is { Length: > 0 } written
+            ? string.Equals(baseline, written, StringComparison.OrdinalIgnoreCase) ? [baseline] : [baseline, written]
+            : [];
+
+    /// <summary>What an import last began to write, as far as the record shows it. Pure.</summary>
+    private static string? LastWriteOf(GitHubSyncConfig config)
+        => config.LastWriteCommitSha is { Length: > 0 } written ? written
+            : config.LastAttemptedCommitSha is { Length: > 0 } attempted
+              && string.Equals(attempted, config.ContentCommitSha, StringComparison.OrdinalIgnoreCase)
+                ? attempted
+                : null;
+
+    /// <summary>Records that an import of <paramref name="commitSha"/> begins to write
+    /// (<see cref="GitHubSyncConfig.LastWriteCommitSha"/>). Writes nothing when it is recorded already.</summary>
+    private IObservable<Unit> RecordWriteBegins(string spacePath, string? sourceId, string commitSha)
+        => ReadConfig(spacePath, sourceId).Take(1).SelectMany(config =>
+            string.Equals(config?.LastWriteCommitSha, commitSha, StringComparison.OrdinalIgnoreCase)
+                ? Observable.Return(Unit.Default)
+                : hub.GetWorkspace().GetMeshNodeStream(ConfigPath(spacePath, sourceId))
+                    .Update(node => node with
+                    {
+                        Content = (Extract<GitHubSyncConfig>(node) ?? new GitHubSyncConfig()) with
+                        {
+                            LastWriteCommitSha = commitSha,
+                        },
+                    })
+                    .Take(1)
+                    .Select(_ => Unit.Default));
+
+    /// <summary>
+    /// 🚨 <b>The newest version this platform can use, when the newest one needs a newer platform</b>
+    /// (policy <c>package-min-mesh-version</c>, MeshWeaver#10258). Only the newest commit used to be
+    /// judged, so a package that changes almost daily stayed at an old version for as long as the
+    /// platform lagged, although versions in between fitted.
+    ///
+    /// <para>The candidates are the commits that changed the package's floor witness, newest first: those
+    /// that stamp a floor. The first one is imported whose floor is stamped for exactly its sources and met
+    /// here, judged as the newest commit was. It must contain everything the mesh was ever given
+    /// (<see cref="MustContain"/>), read again right before the import, because another process may have
+    /// imported something newer meanwhile. A package with a compiled module is left alone: the
+    /// registry serves only the module's newest version, and its sources must not run ahead of it.</para>
+    ///
+    /// <para>Never faults: when no commit can be shown to fit, the newest stays held as before. A commit
+    /// that cannot be judged is passed over, so it never hides an older one that fits. When GitHub itself
+    /// did not answer (<see cref="MayAnswerLater"/>) the search stops instead, because a newer commit
+    /// may fit, and the next pass searches again.</para>
+    /// </summary>
+    private IObservable<FittingCommit> LandNewestFittingCommit(
+        string spacePath, string? sourceId, string userId, GitHubSyncConfig config, string repoUrl,
+        string heldCommit, string token, Action<string, LogLevel>? progress)
+    {
+        var mustContain = MustContain(config);
+        if (mustContain.IsEmpty)
+            return Observable.Return(FittingCommit.None);
+        var folder = config.Subdirectory?.Trim().Trim('/') is { Length: > 0 } sub ? sub + "/" : "";
+        return NewestFittingCommit(repoUrl, folder, heldCommit, config, mustContain, token)
+            .Select(commit => (Commit: commit, Settled: true))
+            .Catch((Exception ex) =>
+            {
+                logger?.LogWarning(ex,
+                    "[ModuleSync] {Space}: whether a commit older than {Held} fits this platform could not be read — "
+                    + "it stays held", spacePath, Short(heldCommit));
+                return Observable.Return((Commit: (string?)null, Settled: !MayAnswerLater(ex)));
+            })
+            .SelectMany(found => found.Commit is not { } commit
+                ? Observable.Return(FittingCommit.None with { Settled = found.Settled })
+                : ReadConfig(spacePath, sourceId).Take(1).SelectMany(now =>
+                    now is null || !MustContain(now).SequenceEqual(mustContain)
+                        ? Observable.Return(FittingCommit.None)
+                        : ReimportAtCommitCore(spacePath, commit, userId, sourceId, progress,
+                                force: false, reconcile: false, mayLandAnOlderCommit: false)
+                            .Select(result => new FittingCommit(commit, result, result.VerdictIsFinal))
+                            .Catch((Exception ex) =>
+                            {
+                                logger?.LogWarning(ex, "[ModuleSync] {Space}: importing {Commit} in place of {Held} failed",
+                                    spacePath, Short(commit), Short(heldCommit));
+                                return Observable.Return(new FittingCommit(commit, null, Settled: false));
+                            })));
+    }
+
+    /// <summary>Whether a read failed because GitHub did not answer it now (a rate limit, a server error, a
+    /// transport failure) — nothing about the commit that was read. Pure.</summary>
+    /// <param name="exception">The read's fault.</param>
+    internal static bool MayAnswerLater(Exception exception) => exception switch
+    {
+        GitHubRateLimitExceededException => true,
+        GitHubApiException api => (int)api.StatusCode >= 500,
+        _ => exception is HttpRequestException or TimeoutException or OperationCanceledException,
+    };
+
+    /// <summary>The newest commit before <paramref name="heldCommit"/> that fits, or null.</summary>
+    private IObservable<string?> NewestFittingCommit(
+        string repoUrl, string folder, string heldCommit, GitHubSyncConfig config,
+        ImmutableList<string> mustContain, string token)
+    {
+        var running = RunningPlatform;
+        return repoClient.ListCommitsTouching(repoUrl, folder + ModuleFloorWitness.FileName, heldCommit, token)
+            .SelectMany(commits => FirstFitting(commits
+                .Where(c => !string.Equals(c, heldCommit, StringComparison.OrdinalIgnoreCase))
+                .TakeWhile(c => !string.Equals(c, config.ContentCommitSha, StringComparison.OrdinalIgnoreCase))
+                .ToImmutableList()));
+
+        IObservable<string?> FirstFitting(ImmutableList<string> rest)
+            => rest.IsEmpty
+                ? Observable.Return<string?>(null)
+                : JudgeOrPassOver(rest[0]).SelectMany(verdict => verdict switch
+                {
+                    ModuleSyncOutcomeKind.Synced => Observable.Return<string?>(rest[0]),
+                    // The Space already holds this one: everything further back is older.
+                    ModuleSyncOutcomeKind.Unchanged => Observable.Return<string?>(null),
+                    _ => FirstFitting(rest.RemoveAt(0)),
+                });
+
+        IObservable<string> JudgeOrPassOver(string commit)
+            => Judge(commit).Catch((Exception ex) =>
+            {
+                if (MayAnswerLater(ex))
+                    return Observable.Throw<string>(ex);
+                logger?.LogWarning(ex, "[ModuleSync] {Repo}: commit {Commit} could not be judged — passed over",
+                    repoUrl, Short(commit));
+                return Observable.Return(ModuleSyncOutcomeKind.Declined);
+            });
+
+        // The cheap questions first: one file, then the ancestry, and the whole package only for a
+        // commit that passes both.
+        IObservable<string> Judge(string commit)
+            => repoClient.GetFileText(repoUrl, folder + "index.json", commit, token)
+                .SelectMany(index => PlatformFloor.Evaluate(ModuleSyncDecision.DeclaredFloor(index), running).IsHeld
+                    ? Observable.Return(ModuleSyncOutcomeKind.Declined)
+                    : mustContain.ToObservable()
+                        .Select(ancestor => repoClient.IsAncestor(repoUrl, ancestor, commit, token))
+                        .Concat()
+                        .All(contained => contained)
+                        .SelectMany(contained => contained
+                            ? JudgeTree(commit)
+                            : Observable.Return(ModuleSyncOutcomeKind.Declined)));
+
+        IObservable<string> JudgeTree(string commit)
+            => repoClient.Fetch(repoUrl, commit, config.Subdirectory, token).SelectMany(snapshot =>
+            {
+                var readings = ModuleSyncDecision.Read(snapshot.Files, snapshot.ListingIsComplete);
+                if (readings is not [{ Root: "", FloorVerified: true, CompiledModule: null }])
+                    return Observable.Return(ModuleSyncOutcomeKind.Declined);
+                return LoadedPackageModulesNow(readings[0].Requires)
+                    .SelectMany(loaded => NewerPlatformNow().Select(newer => ModuleSyncDecision.Judge(
+                        readings, config.ModuleVersions, running, newer, loaded, reconcile: false)[0].Outcome));
+            });
     }
 
     /// <summary>
@@ -859,7 +1062,7 @@ public sealed class GitHubSyncService
             .Select(m => m.UnmetRequirement)
             .OfType<string>()).SelectMany(loaded => NewerPlatformNow().Select(newer =>
         {
-            var running = PrebuiltAdoptionPolicy.RunningPlatformVersion;
+            var running = RunningPlatform;
             return (Func<IEnumerable<ModuleSyncOutcome>?, string?>)(outcomes =>
                 ModuleSyncDecision.CurrentDeclineCondition(outcomes, running, newer, loaded));
         }));
@@ -1223,6 +1426,11 @@ public sealed class GitHubSyncService
     /// it expires only on a resolution that went silent.</summary>
     private static readonly TimeSpan ContentReadBudget = TimeSpan.FromSeconds(30);
 
+    private string? RunningPlatform
+        => hub.ServiceProvider.GetService<INewerPlatformReading>() is { } reading
+            ? reading.RunningPlatform
+            : PrebuiltAdoptionPolicy.RunningPlatformVersion;
+
     /// <summary>
     /// A platform NEWER than the running one that this instance knows is available
     /// (<see cref="INewerPlatformReading"/>), or null — on a mesh that registers no reading, and on one
@@ -1247,7 +1455,7 @@ public sealed class GitHubSyncService
         string repoUrl, string commitish, string? subdirectory, string token, string spaceId,
         SyncIgnore ignore, Action<string, LogLevel>? progress = null, ImportConflictPolicy? policy = null,
         string? baseSha = null, IReadOnlyDictionary<string, string>? heldModuleVersions = null,
-        bool previouslyRetired = false)
+        bool previouslyRetired = false, Func<string, IObservable<Unit>>? beforeWrite = null)
     {
         return repoClient.Fetch(repoUrl, commitish, subdirectory, token)
             .SelectMany(fetched => NewerPlatformNow()
@@ -1274,7 +1482,8 @@ public sealed class GitHubSyncService
                 // either commit, so it is still refused.
                 return SourceRetiredSince(repoUrl, baseSha, snapshot, subdirectory, token, previouslyRetired)
                     .SelectMany(retired => retired
-                        ? RetireDeletedSource(spaceId, snapshot.CommitSha, subdirectory, progress)
+                        ? Begin(beforeWrite, snapshot.CommitSha)
+                            .SelectMany(_ => RetireDeletedSource(spaceId, snapshot.CommitSha, subdirectory, progress))
                         : RefuseEmptySnapshot(repoUrl, snapshot, subdirectory, spaceId, progress));
             }
             // 🚨 #6067 follow-up — what this process RUNS for each package the tree requires, read once
@@ -1283,9 +1492,13 @@ public sealed class GitHubSyncService
             var readings = ModuleSyncDecision.Read(snapshot.Files, snapshot.ListingIsComplete);
             return LoadedPackageModulesNow(readings.SelectMany(r => r.Requires))
                 .SelectMany(loaded => ImportSnapshot(repoUrl, snapshot, readings, loaded, read.NewerPlatform,
-                    subdirectory, token, spaceId, ignore, progress, policy, baseSha, heldModuleVersions));
+                    subdirectory, token, spaceId, ignore, progress, policy, baseSha, heldModuleVersions,
+                    beforeWrite));
         });
     }
+
+    private static IObservable<Unit> Begin(Func<string, IObservable<Unit>>? beforeWrite, string commitSha)
+        => beforeWrite?.Invoke(commitSha) ?? Observable.Return(Unit.Default);
 
     /// <summary>
     /// Whether the configured subdirectory, empty at <paramref name="snapshot"/>, was DELETED in the
@@ -1377,7 +1590,7 @@ public sealed class GitHubSyncService
         ImmutableDictionary<string, LoadedPackageModule> loaded,
         string? newerPlatform, string? subdirectory, string token, string spaceId, SyncIgnore ignore,
         Action<string, LogLevel>? progress, ImportConflictPolicy? policy, string? baseSha,
-        IReadOnlyDictionary<string, string>? heldModuleVersions)
+        IReadOnlyDictionary<string, string>? heldModuleVersions, Func<string, IObservable<Unit>>? beforeWrite)
     {
         // 🚨 EVERY MODULE SYNCS, JUDGED ALONE BY ITS MANIFEST HASH (policy
         // module-sync-per-manifest-hash; Doc/Architecture/ModuleSyncPerManifestHash). This
@@ -1388,19 +1601,10 @@ public sealed class GitHubSyncService
         // module and imports exactly as before.
         // 🚨 …and a floor nobody stamped for THESE sources is no floor on an instance that is
         // behind (ModuleSyncDecision.HoldUnverifiedFloors — memex.systemorph.com 2026-10-09).
-        var running = PrebuiltAdoptionPolicy.RunningPlatformVersion;
-        var modules = ModuleSyncDecision.HoldUnverifiedFloors(
-            ModuleSyncDecision.DeclineUnmetRequirements(
-                ModuleSyncDecision.Decide(
-                    readings,
-                    heldModuleVersions,
-                    running,
-                    reconcile: policy is { Force: true } or { Reconcile: true }),
-                readings,
-                loaded),
-            readings,
-            running,
-            newerPlatform);
+        var running = RunningPlatform;
+        var modules = ModuleSyncDecision.Judge(
+            readings, heldModuleVersions, running, newerPlatform, loaded,
+            reconcile: policy is { Force: true } or { Reconcile: true });
         // 🚨 MeshWeaver#8020 — every decline carries the condition it waits for, stamped with the
         // SAME function the unattended triggers ask (ModuleSyncDecision.DeclineCondition), so a
         // re-attempt under an unchanged condition is skipped rather than re-fetched every pass.
@@ -1517,7 +1721,9 @@ public sealed class GitHubSyncService
                         // named on the activity by the KEYED line every import path logs at the
                         // end (`LogImportOutcome` → `BundleHeldLine`, en + de). Two writers of
                         // one fact, one of them untranslatable, is the #3236 shape.
-                        return StaticRepoImporter.ImportSource(hub, source, logger, policy, changedNodePaths)
+                        return Begin(beforeWrite, snapshot.CommitSha)
+                            .SelectMany(_ => StaticRepoImporter.ImportSource(
+                                hub, source, logger, policy, changedNodePaths))
                             // The held types travel ON the result, so the one activity line every
                             // import path logs can name them and the baseline decision below can
                             // see them without a second channel.
@@ -2023,6 +2229,8 @@ public sealed class GitHubSyncService
                     LastContentCommitSha = ContentCommitAfter(
                         cur.LastContentCommitSha, outcome, seenCommitSha, attemptedCommitSha, contentCommitSha),
                     LastSyncedAt = advanceHorizon ? now : cur.LastSyncedAt,
+                    // A record from before the field: kept while its last attempt still shows it.
+                    LastWriteCommitSha = LastWriteOf(cur),
                     // 🚨 #8953 — the Ignore set a LANDED import applied (a commit the mesh now holds,
                     // read under that set), so the next import reconciles only when it changes again.
                     LastImportedIgnoreFingerprint = seenCommitSha is { Length: > 0 } && attemptedConfig is not null
@@ -2087,6 +2295,7 @@ public sealed class GitHubSyncService
         => seenCommitSha is { Length: > 0 } ? null
             : contentCommitSha is { Length: > 0 } ? contentCommitSha
             : attemptedCommitSha is null or "" || string.Equals(outcome, "Skipped", StringComparison.OrdinalIgnoreCase)
+              || outcome is DeclinedOutcome or RequirementUnmetOutcome
                 ? current
                 : null;
 

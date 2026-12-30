@@ -950,7 +950,8 @@ public static class GitHubActivityExtensions
             ctx.Log(requirementUnmet);
         if (ModulesFloorUnverifiedLine(result) is { } floorUnverified)
             ctx.Log(floorUnverified);
-        ctx.Log(ImportedLine(result, commitish));
+        ctx.Log(ImportedLine(result,
+            result.FittingCommitSha is { Length: > 8 } fitting ? fitting[..8] : result.FittingCommitSha ?? commitish));
     }
 
     /// <summary>
