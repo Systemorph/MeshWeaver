@@ -476,7 +476,7 @@ before the install, so an update that was overtaken while it was being decided d
 | The listed release is newer | Taken by the package's policy, as before |
 | Equal releases with different content, or a version that cannot be ordered | The content hash decides, as before |
 | A person installs an older release, or the source is configured to an older ref and the boot install reads it | Taken: both go through the install itself, not through this pass |
-| The record was installed from a repository this installation no longer watches | The remaining source's listing is taken, older or not: an operator moved the package |
+| The record was installed from a repository this installation no longer watches | The remaining source's listing is taken, older or not: an operator moved the package. Until the catalog nodes have been read, no repository counts as unwatched; a failed read is retried after 30 s, then at growing intervals up to 30 min |
 
 A release that does not load is therefore not replaced by an older one on its own. Roll forward, or
 install the older release by hand; a package set to update automatically takes the next newer listing
