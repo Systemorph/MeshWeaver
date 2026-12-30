@@ -1,11 +1,13 @@
 using System.Collections.Immutable;
 using System.Collections.Concurrent;
 using System.Reactive;
+using System.Reactive.Concurrency;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MeshWeaver.Data;
 using MeshWeaver.Graph;
+using MeshWeaver.Hosting;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
@@ -82,6 +84,16 @@ public sealed class PluginUpdateWatcher : Microsoft.Extensions.Hosting.IHostedSe
     /// <see cref="watchedOrigins"/>. Until both have, its silence about an origin proves nothing.</summary>
     private volatile bool catalogsRead, configurationRead;
 
+    /// <summary>The one read of the catalog nodes with its retries; a second <see cref="Start"/> replaces it.</summary>
+    private readonly SerialDisposable catalogRead = new();
+
+    /// <summary>Reads the catalog nodes once. A test replaces it to make a read fail.</summary>
+    internal Func<IObservable<IReadOnlyList<MeshNode>>> ReadCatalogs { get; init; }
+
+    /// <summary>The wait before retry number n (from 1) of a failed catalog read: 30 s, doubled up to 30 min.</summary>
+    internal Func<int, TimeSpan> CatalogRetryDelay { get; init; } = retry =>
+        TimeSpan.FromSeconds(Math.Min(1800, 30 * Math.Pow(2, Math.Min(retry, 10) - 1)));
+
     /// <summary>The head sha each build node last evicted the listing cache for, so two origins on
     /// one repository evict once per green build. Instance state — one per mesh.</summary>
     private readonly ConcurrentDictionary<string, string> lastEvicted = new(StringComparer.Ordinal);
@@ -105,6 +117,8 @@ public sealed class PluginUpdateWatcher : Microsoft.Extensions.Hosting.IHostedSe
     {
         this.hub = hub;
         this.logger = logger;
+        ReadCatalogs = CatalogNodes;
+        subscriptions.Add(catalogRead);
         subscriptions.Add(lane.Concat().Subscribe(
             _ => { },
             ex => logger?.LogError(ex,
@@ -141,33 +155,42 @@ public sealed class PluginUpdateWatcher : Microsoft.Extensions.Hosting.IHostedSe
     /// </summary>
     public void Start()
     {
-        var meshService = hub.ServiceProvider.GetRequiredService<IMeshService>();
-        var accessService = hub.ServiceProvider.GetRequiredService<AccessService>();
-
-        // Catalogs are read as SYSTEM: this runs on mesh startup with no ambient user, and a
-        // catalog node is not anonymous-readable on an access-gated portal.
-        // RunAsSystem, never `Observable.Using(() => ImpersonateAsSystem(), …)` — store and restore
-        // of the identity must land on the same thread (AGENTS.md; #1790).
-        var sub = accessService.RunAsSystem(() => meshService
-                .Query<MeshNode>(MeshQueryRequest.FromQuery(
-                    // A catalog node is authored wherever its registry lives — mesh-wide by
-                    // nature (#3202 — fan-out is opt-in).
-                    MeshWideQuery.OfType(PluginCatalogConfigurationExtensions.CatalogNodeType)))
-                .Take(1))
+        // 🚨 A failed read is asked again (MeshWeaver#10461). It used to end here: the catalogs' repositories
+        // stayed unwatched, and which sources are gone stayed unknown (MayWatch), until the process restarted.
+        catalogRead.Disposable = StandingWatchRecovery.ReopenOnTransientFault(
+                ReadCatalogs, int.MaxValue, CatalogRetryDelay, Scheduler.Default,
+                (ex, retry, wait) => logger?.LogWarning(ex,
+                    "Plugin update watcher could not read the catalog set; retry {Retry} in {Wait}.", retry, wait),
+                _ => true)
             .Subscribe(
-                change =>
+                catalogs =>
                 {
-                    foreach (var node in change.Items)
+                    foreach (var node in catalogs)
                         WatchCatalog(node);
                     catalogsRead = true;
                 },
                 ex => logger?.LogWarning(ex, "Plugin update watcher could not read the catalog set."));
-        subscriptions.Add(sub);
 
         WatchConfiguredSources();
         configurationRead = true;
         ArmSafetyNet();
     }
+
+    /// <summary>
+    /// The catalog nodes as they are now, read as SYSTEM: this runs on mesh startup with no ambient user, and a
+    /// catalog node is not anonymous-readable on an access-gated portal. RunAsSystem, never
+    /// <c>Observable.Using(() => ImpersonateAsSystem(), …)</c>: store and restore of the identity must land on
+    /// the same thread (AGENTS.md; #1790).
+    /// </summary>
+    private IObservable<IReadOnlyList<MeshNode>> CatalogNodes() =>
+        hub.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() =>
+                hub.ServiceProvider.GetRequiredService<IMeshService>()
+                    .Query<MeshNode>(MeshQueryRequest.FromQuery(
+                        // A catalog node is authored wherever its registry lives — mesh-wide by
+                        // nature (#3202 — fan-out is opt-in).
+                        MeshWideQuery.OfType(PluginCatalogConfigurationExtensions.CatalogNodeType)))
+                    .Take(1))
+            .Select(change => (IReadOnlyList<MeshNode>)change.Items.ToList());
 
     /// <summary>
     /// 🚨 The sources an installation actually INSTALLS from are configured, not only node-declared
