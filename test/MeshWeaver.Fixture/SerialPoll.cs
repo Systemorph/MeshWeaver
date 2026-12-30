@@ -35,9 +35,8 @@ public static class SerialPoll
     public static IObservable<T> Every<T>(TimeSpan pause, Func<IObservable<T>> read, IScheduler? scheduler = null)
     {
         ArgumentNullException.ThrowIfNull(read);
+        // The pause sits in the re-subscribe itself, so a read that completes at once cannot turn this into a busy loop.
         return Observable.Defer(read)
-            .Concat(Observable.Timer(pause, scheduler ?? DefaultScheduler.Instance)
-                .SelectMany(_ => Observable.Empty<T>()))
-            .Repeat();
+            .RepeatWhen(completed => completed.Delay(pause, scheduler ?? DefaultScheduler.Instance));
     }
 }
