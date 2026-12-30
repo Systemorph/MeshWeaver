@@ -326,8 +326,9 @@ def control_first(control_manifests: object, version: str) -> dict:
 
     Returns {"action", "version", "move_pointers", "announce", "control_newest"}:
       * `done` — memex-control already carries `version` (idempotent re-run);
-      * `tag`  — write the version tag, and the line pointers when `move_pointers` (never backwards:
-                 a NEWER control version already tagged keeps the pointers where they are).
+      * `tag`  — write the version tag, and the line's label and pointers when `move_pointers` (never
+                 backwards: a NEWER control version of the same MAJOR keeps them where they are; the
+                 label and the pointers belong to one line, so another line's newer build does not).
     `announce` — hand THIS build to control's roll lane (`control_announcement`): true unless a NEWER
     control version is already tagged, on `done` as on `tag` (a re-run re-announces; the routing
     side dedupes, and a re-delivery is how a lost POST is closed). Never an older build: that
@@ -346,10 +347,11 @@ def control_first(control_manifests: object, version: str) -> dict:
     numbered = [(n, t) for t in control_tags if (n := run_number_of(t)) is not None]
     newest = max(numbered)[1] if numbered else ""
     newest_or_self = not numbered or n_self >= max(numbered)[0]
+    newest_of_line = all(n_self >= n for n, t in numbered if _in_major(t, major_of(version)))
     if version in control_tags:
         return {"action": "done", "version": version, "move_pointers": False,
                 "announce": newest_or_self, "control_newest": newest}
-    return {"action": "tag", "version": version, "move_pointers": newest_or_self,
+    return {"action": "tag", "version": version, "move_pointers": newest_of_line,
             "announce": newest_or_self, "control_newest": newest}
 
 
@@ -2166,6 +2168,9 @@ def self_test() -> int:
     cf = control_first([{"tags": ["0d14493"]}, {"tags": ["3.0.0-ci.9601"]}], "3.0.0-ci.9598")
     check("control-first: never moves the line pointers backwards past a newer control version",
           cf["action"] == "tag" and cf["move_pointers"] is False and cf["control_newest"] == "3.0.0-ci.9601", str(cf))
+    cf = control_first([{"tags": ["4.0.17459"]}, {"tags": ["3.1.17440"]}], "3.1.17458")
+    check("control-first: another LINE's newer build does not hold this line's label and pointers back (nor is this one announced)",
+          cf["action"] == "tag" and cf["move_pointers"] is True and cf["announce"] is False, str(cf))
     check("control-first: a first-ever control version moves the pointers",
           control_first([], "3.0.0-ci.9598")["move_pointers"] is True)
     import inspect as _i
