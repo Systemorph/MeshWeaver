@@ -2,6 +2,7 @@ using System;
 using System.Collections.Immutable;
 using System.IO;
 using System.Reactive.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
@@ -111,7 +112,7 @@ public class AnUnavailableReleaseRecutIsReissuedWhenTheStoreAnswersTest(ITestOut
     /// </summary>
     private async Task<NodeTypeBuildState.ReleaseCreateOutcome> RecutRefusedAndStampAsync(
         string typePath, NodeCompilationResult build, string stamped, MeshNode seeded, string? classOverride = null,
-        Action? beforeStamp = null)
+        Func<Task>? beforeStamp = null)
     {
         var ct = TestContext.Current.CancellationToken;
         var logger = Mesh.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("MeshWeaver.Graph.CompileWatcher");
@@ -130,7 +131,8 @@ public class AnUnavailableReleaseRecutIsReissuedWhenTheStoreAnswersTest(ITestOut
             "a create the store never saw is classified Unavailable AT THE ARM, from the typed rejection "
             + "reason — never parsed out of the sentence");
 
-        beforeStamp?.Invoke();
+        if (beforeStamp is not null)
+            await beforeStamp();
         await Mesh.GetMeshNodeStream(typePath).Update(current =>
             {
                 var def = current.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions)!;
@@ -218,6 +220,101 @@ public class AnUnavailableReleaseRecutIsReissuedWhenTheStoreAnswersTest(ITestOut
                 "the release node exists at the ORIGINAL stamped id — not a fresh one");
         release.ContentAs<NodeTypeRelease>(Mesh.JsonSerializerOptions)!.AssemblyStoreVersion
             .Should().Be(736L, "the release names the recorded build");
+    }
+
+    // ───────────── two re-issuers, one release (#9202) ─────────────
+    //
+    // A release create the store refused as Unavailable is re-issued by BOTH the pending-write ledger
+    // (#7380, every create) and the watch on the stamp (#7072). Both go for the SAME id, and each covers a
+    // loss the other cannot: the ledger a stamp the store never took, the stamp a ledger that died with its
+    // process. The first case fixes the order (ledger first), the second lets both start on the same evidence.
+    // The contract in both: one release node, written once, and one adoption.
+
+    private PendingWriteLedger Ledger => Mesh.ServiceProvider.GetRequiredService<PendingWriteLedger>();
+
+    /// <summary>The ledger lands the release first; the watch then meets it at its id and adopts it.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task TheLedgerLandsTheReleaseFirst_AndTheWatchAdoptsThatOne()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var typePath = $"{TestPartition}/LedgerFirst{Guid.NewGuid().ToString("N")[..8]}";
+        var (build, stamped, seeded) = await SeedActivatedAsync(typePath);
+        var landedFirst = LedgerOutcome(stamped, ct);
+
+        // The store comes back between the refused create and the stamp, so only the ledger holds an
+        // obligation when the evidence arrives.
+        using var refusal = Storage.RefuseWritesAsUnreachable(stamped);
+        await RecutRefusedAndStampAsync(typePath, build, stamped, seeded, beforeStamp: async () =>
+        {
+            Ledger.Pending.Should().ContainSingle(w => w.Path == stamped,
+                "the refused release create is recorded like every other create");
+            refusal.Release();
+            TheStoreAnswersAgain();
+            (await landedFirst).Verdict.Should().Be(PendingWriteVerdict.Landed, "the ledger's re-issue is the first to arrive");
+        });
+
+        var written = await StoredRelease(stamped, ct);
+        await Adopted(typePath, stamped, ct);
+        await OneReleaseWrittenOnce(typePath, written, ct);
+    }
+
+    /// <summary>
+    /// Both start on the SAME evidence: the store accepting the stamp is a durable commit, which wakes the
+    /// ledger, and the stamp itself wakes the watch. Which one lands the release is not fixed, and must not
+    /// matter: the ledger's intent is settled and never dropped, and one release is stored and adopted.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task BothReissueOnTheSameEvidence_AndOneReleaseIsStoredAndAdopted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var typePath = $"{TestPartition}/BothReissue{Guid.NewGuid().ToString("N")[..8]}";
+        var (build, stamped, seeded) = await SeedActivatedAsync(typePath);
+        var settled = LedgerOutcome(stamped, ct);
+
+        using var refusal = Storage.RefuseWritesAsUnreachable(stamped);
+        await RecutRefusedAndStampAsync(typePath, build, stamped, seeded, beforeStamp: () =>
+        {
+            Ledger.Pending.Should().ContainSingle(w => w.Path == stamped,
+                "the refused release create is recorded like every other create");
+            refusal.Release();
+            return Task.CompletedTask;
+        });
+
+        await Adopted(typePath, stamped, ct);
+        var written = await StoredRelease(stamped, ct);
+        (await settled).Verdict.Should().BeOneOf(
+            [PendingWriteVerdict.Landed, PendingWriteVerdict.AlreadyPresent],
+            "the ledger either lands the release or finds the watch's one at the same id");
+
+        // Later evidence finds no obligation left on either side.
+        TheStoreAnswersAgain();
+        Ledger.Pending.Should().NotContain(w => w.Path == stamped, "the ledger's intent is settled");
+        await Adopted(typePath, stamped, ct);
+        await OneReleaseWrittenOnce(typePath, written, ct);
+    }
+
+    private Task<PendingWriteOutcome> LedgerOutcome(string path, CancellationToken ct) =>
+        Ledger.Outcomes.Where(o => o.Write.Path == path)
+            .Should().Within(TestTimeouts.CrossSilo).Emit("the ledger re-issues the refused release create", ct);
+
+    private Task<MeshNode> StoredRelease(string path, CancellationToken ct) =>
+        Storage.Read(path, Mesh.JsonSerializerOptions).Where(n => n is not null).Select(n => n!)
+            .Should().Within(TestTimeouts.Convergence).Emit("the release is stored at the stamped id", ct);
+
+    private Task<MeshNode> Adopted(string typePath, string stamped, CancellationToken ct) =>
+        Mesh.GetMeshNodeStream(typePath)
+            .Should().Within(TestTimeouts.CrossSilo)
+            .Match(n => n.ContentAs<NodeTypeDefinition>(Mesh.JsonSerializerOptions) is { UnreleasedBuildPath: null } d
+                        && d.LatestReleasePath == stamped,
+                "the type names the one release and carries no stamp any more", ct);
+
+    private async Task OneReleaseWrittenOnce(string typePath, MeshNode written, CancellationToken ct)
+    {
+        (await StoredRelease(written.Path, ct)).Version.Should().Be(written.Version,
+            "the second attempt wrote nothing over the release");
+        var children = await Storage.ListChildPaths($"{typePath}/{GraphNodeTypeNames.ReleaseSegment}")
+            .Should().Within(TestTimeouts.Convergence).Emit("the store lists the type's releases", ct);
+        children.NodePaths.Should().Equal([written.Path], "one intent leaves exactly one release node");
     }
 
     /// <summary>
@@ -339,7 +436,11 @@ public class AnUnavailableReleaseRecutIsReissuedWhenTheStoreAnswersTest(ITestOut
         FaultSwitch? judgedSwitch = null;
         using (Storage.RefuseWritesAsUnreachable(stamped))
             await RecutRefusedAndStampAsync(typePath, build, stamped, seeded,
-                beforeStamp: () => judgedSwitch = Storage.RefuseWritesAsJudged(stamped));
+                beforeStamp: () =>
+                {
+                    judgedSwitch = Storage.RefuseWritesAsJudged(stamped);
+                    return Task.CompletedTask;
+                });
 
         var judged = judgedSwitch!;
         try
