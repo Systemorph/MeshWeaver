@@ -396,14 +396,16 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
     }
 
     /// <summary>The waits grow and stay bounded, however long the read keeps failing.</summary>
-    [Fact]
-    public void TheWaitBetweenCatalogReads_GrowsToHalfAnHour()
+    [Theory]
+    [InlineData(1, 30)]
+    [InlineData(2, 60)]
+    [InlineData(6, 960)]
+    [InlineData(7, 1800)]
+    [InlineData(int.MaxValue, 1800)]
+    public void TheWaitBetweenCatalogReads_GrowsToHalfAnHour(int retry, double seconds)
     {
         using var watcher = new PluginUpdateWatcher(Mesh);
-        Assert.Equal(TimeSpan.FromSeconds(30), watcher.CatalogRetryDelay(1));
-        Assert.Equal(TimeSpan.FromSeconds(60), watcher.CatalogRetryDelay(2));
-        Assert.Equal(TimeSpan.FromMinutes(30), watcher.CatalogRetryDelay(8));
-        Assert.Equal(TimeSpan.FromMinutes(30), watcher.CatalogRetryDelay(int.MaxValue));
+        Assert.Equal(seconds, watcher.CatalogRetryDelay(retry).TotalSeconds);
     }
 
     /// <summary>The test host starts the hosted watcher and these tests start it again: a green build is still
