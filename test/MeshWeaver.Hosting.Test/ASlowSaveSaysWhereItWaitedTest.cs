@@ -2,13 +2,13 @@ using System.Collections.Concurrent;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
-using System.Reactive.Threading.Tasks;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MeshWeaver.Hosting.Persistence;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Mesh.Threading;
+using MeshWeaver.Messaging;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -105,7 +105,7 @@ public class ASlowSaveSaysWhereItWaitedTest
 
     /// <summary>A write that stays in the store for <see cref="Held"/>.</summary>
     private static Task<int> Hold(CancellationToken ct) =>
-        Observable.Timer(Held).Select(_ => 1).ToTask(ct);
+        Observable.Timer(Held).Select(_ => 1).Await(ct);
 
     /// <summary>A store that writes on a lane, as the database backend does.</summary>
     private sealed class LaneStore(SerialWriteLane lane, Func<Task> inStore) : IStorageAdapter
