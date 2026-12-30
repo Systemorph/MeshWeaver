@@ -33,6 +33,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -2330,6 +2331,85 @@ def run_pointers_b_cases(root, case) -> None:
          rc != 0 and not docker and not mirror, f"rc={rc}")
 
 
+# ── the control lane: one writer for the line's label (#10485) ─────────────────────────────────────
+# Measured 2026-12-30: CD 52806480378 (core 08c7974) and CD 52805212360 (the older d325aa6)
+# promoted their control images at the same time. Both jobs wrote `memex-control:main`; the older run's
+# write landed between the newer run's copy and its readback, so the newer build went RED and `main`
+# named the older one. The steps are EXECUTED here, in that order, against a stub registry.
+def run_control_label_cases(root, case) -> None:
+    import yaml
+    text = (root / WORKFLOW).read_text(encoding="utf-8")
+    fill = {"env.ACR": LP_ACR, "env.REGISTRY": LP_REGISTRY}
+    try:
+        identity = workflow_yaml.step_run(root / WORKFLOW, "control_identity", job_name="control-promote", expressions=fill)
+        tag = workflow_yaml.step_run(root / WORKFLOW, "tag_control", job_name="control-first", expressions=fill)
+    except workflow_yaml.WorkflowYamlError as e:
+        die(str(e))
+
+    def written(body: str, env: dict[str, str]) -> tuple[int, str, set[str]]:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            scripts = tmp / "tree/.github/scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "platform-version.py").write_text((root / ".github/scripts/platform-version.py").read_text())
+            (tmp / "bin").mkdir()
+            for path, stub in ((scripts / "mirror-image-to-registry.sh", RECORDING_MIRROR), (tmp / "bin/docker", RECORDING_DOCKER)):
+                path.write_text(stub)
+                path.chmod(0o755)
+            for name in ("docker", "mirror", "summary"):
+                (tmp / name).touch()
+            p = subprocess.run(["bash", "-c", body], cwd=tmp / "tree", capture_output=True, text=True, env={
+                **os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "DOCKER_CALLS": str(tmp / "docker"),
+                "MIRROR_CALLS": str(tmp / "mirror"), "GITHUB_STEP_SUMMARY": str(tmp / "summary"), **env})
+            refs: set[str] = set()
+            for line in (tmp / "docker").read_text().splitlines():
+                words = line.split()
+                refs.update(words[i + 1] for i, w in enumerate(words) if w == "--tag")
+            for line in (tmp / "mirror").read_text().splitlines():
+                refs.update(line.split()[1:])
+            return p.returncode, p.stdout + p.stderr, refs
+
+    def both(*tags: str) -> set[str]:
+        return {f"{host}/memex-control:{t}" for host in (LP_ACR, LP_REGISTRY) for t in tags}
+
+    newer = {"SHA": "08c7974", "STAGING": "staging-08c7974-2", "V_CONTROL": "4.0.17459", "LABEL": "main"}
+    older = {"SHA": "d325aa6", "STAGING": "staging-d325aa6-1", "V_CONTROL": "4.0.17458", "LABEL": "main"}
+    for run in (newer, older):
+        rc, log, refs = written(identity, run)
+        case(f"control-promote of {run['SHA']} writes its commit's own tag on both registries, and nothing that moves",
+             rc == 0 and refs == both(run["SHA"]), f"rc={rc} refs={sorted(refs)} log={log}")
+
+    spec = importlib.util.spec_from_file_location("arm_promoted_set", root / ".github/scripts/arm-promoted-set.py")
+    arm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(arm)
+    for order in ((newer, older), (older, newer)):
+        registry: dict[str, str] = {}
+        ok, logs = True, []
+        for run in order:
+            rows = [{"tags": [t]} for t in registry]
+            move = arm.control_first(rows, run["V_CONTROL"])["move_pointers"]
+            rc, log, refs = written(tag, {**run, "MOVE": str(move).lower()})
+            ok = ok and rc == 0 and both(run["V_CONTROL"]) <= refs and (both("main", "4-latest") <= refs) == move
+            logs.append(log)
+            registry.update({r.rsplit(":", 1)[1]: run["SHA"] for r in refs})
+        case(f"control-first, {order[0]['SHA']} then {order[1]['SHA']}: `main` ends on the newer build, each version on its own",
+             ok and registry["main"] == registry["4-latest"] == newer["SHA"] and registry[older["V_CONTROL"]] == older["SHA"],
+             f"{registry} {logs}")
+    rc, log, refs = written(tag, {**newer, "LABEL": "", "MOVE": "true"})
+    case("control-first without a line label writes NOTHING", rc != 0 and not refs, f"rc={rc} refs={sorted(refs)}")
+
+    def writers(workflow_text: str) -> dict[str, object]:
+        """The control-lane jobs whose steps name both the control repository and the label, with their concurrency group."""
+        return {name: (job.get("concurrency") or {}).get("group") for name, job in yaml.safe_load(workflow_text)["jobs"].items()
+                if any("/memex-control:" in str(s.get("run", "")) and "$LABEL" in str(s.get("run", "")) for s in job.get("steps", []))}
+    case("the label of memex-control has ONE writing job, and its runs are serialized for all lines",
+         writers(text) == {"control-first": "main-cd-control-first"}, f"{writers(text)}")
+    own = '"${{ env.REGISTRY }}/memex-control:$SHA"'
+    leaky = text.replace(own, own + ' "${{ env.REGISTRY }}/memex-control:$LABEL"', 1)
+    case("MUTATION CONTROL: a control-promote that writes the label again is caught",
+         leaky != text and "control-promote" in writers(leaky), f"{writers(leaky)}")
+
+
 # ── promote as a WHOLE: a death between two phases must read as an INCOMPLETE set (#10186) ─────────
 # The reconcile probe (`check-image-set.sh <short-sha>`) reads commit tags and nothing else. While phase
 # A wrote them first, a death in phase B — or before the promotion record — left a set the probe called
@@ -3748,6 +3828,10 @@ printf %s "$http"; exit "$rc"
     print()
     print(f"── step `{POINTERS_B_STEP_ID}` (promote, Phase B: the line's label, `latest` per line) ──")
     run_pointers_b_cases(root, case)
+
+    print()
+    print("── the control lane: one writer for the line's label (#10485) ──")
+    run_control_label_cases(root, case)
 
     print()
     print("── job `promote`, every tag-writing step in order: a torn promotion is never complete (#10186) ──")

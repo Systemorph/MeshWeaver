@@ -322,9 +322,18 @@ public class ScalableSubjectsTest(ITestOutputHelper output)
         }
 
         ChurnThenEmit(10, 1); // warm-up
-        var oneRead = ChurnThenEmit(1, 2);
-        var manyReads = ChurnThenEmit(1_000, 3);
-        var quiet = ChurnThenEmit(0, 4);
+        // The lowest of several runs (WritingTests, "An allocation budget is read as the lowest of several
+        // runs"): while other threads allocate, one reading can be up to 8 KB too high. A quiet emission is 24 B
+        // and read 8,200 B in CI (#10486). Every run repeats the whole sequence, so an emission that copies
+        // the observers does so in each of them.
+        long oneRead = long.MaxValue, manyReads = long.MaxValue, quiet = long.MaxValue;
+        for (var run = 0; run < 5; run++)
+        {
+            oneRead = Math.Min(oneRead, ChurnThenEmit(1, 2));
+            manyReads = Math.Min(manyReads, ChurnThenEmit(1_000, 3));
+            quiet = Math.Min(quiet, ChurnThenEmit(0, 4));
+        }
+
         output.WriteLine($"emission at {crowdSize} observers: {quiet} B quiet, {oneRead} B after 1 read, {manyReads} B after 1,000 reads");
 
         var oneSnapshot = crowdSize * IntPtr.Size;
