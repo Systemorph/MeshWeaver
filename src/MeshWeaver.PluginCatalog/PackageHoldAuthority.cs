@@ -49,6 +49,20 @@ internal static class PackageHoldAuthority
     public static bool IsOlderThanInstalled(PackageManifest record, PackageManifest candidate) =>
         Compare(PackagePlatformFloorGate.RecordVersionOf(candidate), PackagePlatformFloorGate.RecordVersionOf(record)) < 0;
 
+    /// <summary>
+    /// Whether taking <paramref name="candidate"/> would step the installed package back (pure). Unlike
+    /// <see cref="IsOlderThanInstalled"/>, which only words a hold, this decides whether an update is taken,
+    /// so like is compared with like: a listing that states no released version names only the declared series
+    /// (<c>4.22.0</c>), and that is compared with the declared series, never with the installed release
+    /// (<c>4.22.7</c>) it may well be newer than. Not ordered or not comparable is false.
+    /// </summary>
+    /// <param name="record">The install record.</param>
+    /// <param name="candidate">The listed package.</param>
+    public static bool StepsBack(PackageManifest record, PackageManifest candidate) =>
+        string.IsNullOrWhiteSpace(candidate.ReleasedVersion)
+            ? Compare(candidate.Version, record.Version) < 0
+            : IsOlderThanInstalled(record, candidate);
+
     /// <summary>Whether the record's note names a version older than the installed one: no pass holds that.</summary>
     /// <param name="record">The install record.</param>
     public static bool IsStale(PackageManifest record) =>
