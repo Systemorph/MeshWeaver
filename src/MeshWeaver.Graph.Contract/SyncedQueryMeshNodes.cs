@@ -634,8 +634,9 @@ internal static class SyncedQueryFold
         {
             var node = change.Items[i];
             var path = node.Path;
+            // A row without an address cannot be compared, so the frame passes.
             if (string.IsNullOrEmpty(path))
-                continue;
+                return false;
             if (!state.Dict.TryGetValue(path, out var held)
                 || held.IsDefinitionOnly != node.IsDefinitionOnly
                 || held with { Content = null } != node with

@@ -198,6 +198,7 @@ public class PermissionRepeatTest(ITestOutputHelper output) : MonolithMeshTestBa
         SyncedQueryFold.WritesNothingNew(SyncedQueryFold.Apply(seed, Frame(QueryChangeType.Added, node)), Frame(QueryChangeType.Added, node))
             .Should().BeFalse("nothing has answered yet");
         SyncedQueryFold.WritesNothingNew(state, Frame(QueryChangeType.Updated, node, new MeshNode("h", "p/_Access"))).Should().BeFalse("one row is new");
+        SyncedQueryFold.WritesNothingNew(state, Frame(QueryChangeType.Updated, node, new MeshNode("", ""))).Should().BeFalse("a row without an address cannot be compared");
 
         var unreadable = SyncedQueryFold.Apply(seed, Frame(QueryChangeType.Initial, node with { Content = document.RootElement }));
         document.Dispose();
