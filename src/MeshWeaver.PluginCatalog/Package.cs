@@ -786,6 +786,19 @@ public record PackageManifest
     public string? HeldFrom { get; init; }
 
     /// <summary>
+    /// The platform floor a process of this instance found MET, as <c>{version} needs platform ≥ {floor}</c>, stated
+    /// when that process ended or replaced a floor hold. While the instance rolls, a process on an older platform
+    /// reads the same record and must not state the hold again (MeshWeaver#10317,
+    /// <see cref="PackagePlatformFloorGate.ShouldDispatch"/>). Cleared by the next install.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FloorMet { get; init; }
+
+    /// <summary>When <see cref="FloorMet"/> was stated.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? FloorMetAt { get; init; }
+
+    /// <summary>
     /// Why an unattended update pass left this install alone although the listing it read differs: the listing
     /// is an OLDER version than the installed one (MeshWeaver#10317). Stated once per install and cleared by
     /// the next one; null when no pass has met an older listing since.
