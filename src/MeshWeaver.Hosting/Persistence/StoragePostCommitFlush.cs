@@ -154,6 +154,12 @@ internal sealed class StoragePostCommitFlush(IMessageHub hub) : IPostCommitFlush
         => live is MeshNode node
            && hub.ServiceProvider.GetService<PostCommitFlushRegistry>()?.WasRefused(node.Path) == true;
 
+    /// <inheritdoc />
+    public IObservable<bool>? PendingFlush(object live)
+        => live is MeshNode node
+            ? hub.ServiceProvider.GetService<PostCommitFlushRegistry>()?.PendingClaim(node.Path)
+            : null;
+
     // Feed-only publish for a write path that persists by SOME OTHER route and so must not call
     // Flush (that would double-write) while still needing the Updated event that evicts the
     // Workspace's _remoteStreamCache — without it a fresh subscriber after a cross-hub MeshNode
