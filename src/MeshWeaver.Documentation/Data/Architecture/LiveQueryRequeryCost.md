@@ -172,6 +172,33 @@ when a `NodeType` is written, which is a relevant change). Per-node write cost s
   and a System query in a mesh with an undeclared Read validator, both still re-read on a foreign
   write.
 
+## Re-runs that nothing had changed for (MeshWeaver#10462)
+
+Live queries re-ran more often than needed, for two reasons.
+
+**An input written again unchanged counted as a change.** The permission inputs re-read their rows on
+writes nearby, and a row read again never equalled the row already held, because its lists were compared
+by reference. `SyncedQueryFold.WritesNothingNew` now compares the data: every value of the node except
+`Version`, `LastModified` and `LastModifiedBy`. Only an added or updated frame whose rows are all held
+unchanged is dropped. First answers, resets, removals, errors and anything that cannot be compared always
+pass. The decision itself is unchanged. The `dropped=` value in the `[READRECHECK]` line counts the
+dropped frames.
+
+**What arrived during a query's first read was replayed one entry at a time.** Over a store that answers
+inline, each entry finished its run before the next one was pushed, so nothing was combined and N entries
+cost N full reads. The backlog is now one trigger, and so costs one read.
+
+Local test: an in-memory store that hands out a freshly read row each time, three live queries over all
+partitions, one run per value, CPU time.
+
+| Partitions | Starting the three queries | One write whose type is not known |
+|---|---|---|
+| 50 | 8.0 s → 0.5 s | 151 ms → 100 ms |
+| 200 | 171.7 s → 1.2 s | 462 ms → 269 ms |
+| 300 | 385.0 s → 1.6 s | 704 ms → 405 ms |
+
+Regression test: `PermissionRepeatTest` (MeshWeaver.Graph.Test).
+
 ## A finished run must never dispose the run after it (MeshWeaver#7372)
 
 `CoalesceWhileRunning` runs one re-query at a time. A trigger that arrives during a run marks one
