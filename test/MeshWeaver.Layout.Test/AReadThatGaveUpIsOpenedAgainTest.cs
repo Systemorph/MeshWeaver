@@ -27,6 +27,7 @@ public class AReadThatGaveUpIsOpenedAgainTest : HubTestBase
     private const string TopLevel = nameof(TopLevel);
     private const string Nested = nameof(Nested);
     private const string NestedStream = nameof(NestedStream);
+    private const string Feed = nameof(Feed);
     private const string Broken = nameof(Broken);
     private const string Inner = nameof(Inner);
 
@@ -76,6 +77,12 @@ public class AReadThatGaveUpIsOpenedAgainTest : HubTestBase
                     Controls.Stack.WithView((host, _) => Read(host, Nested, GaveUp), Inner)))
                 .WithView(NestedStream, (LayoutAreaHost host, RenderingContext _) => Observable.Return<UiControl?>(
                     Controls.Stack.WithView(Observable.Defer(() => Read(host, NestedStream, GaveUp)), Inner)))
+                .WithView(Feed, (LayoutAreaHost host, RenderingContext _) =>
+                {
+                    host.SubscribeToDataStream("feed", Observable.Timer(TimeSpan.FromMilliseconds(300))
+                        .SelectMany(_ => Observable.Throw<string>(GaveUp())));
+                    return Content;
+                })
                 .WithView(Broken, (LayoutAreaHost host, RenderingContext _)
                     => Read(host, Broken, () => new InvalidOperationException("an ordinary defect"))));
 
@@ -119,6 +126,16 @@ public class AReadThatGaveUpIsOpenedAgainTest : HubTestBase
     public void TheWaitIsSpread_AndNeverShorterThanTheMinimum(double random, int seconds)
         => (AreaReadReopenOptions.Default with { Random = () => random }).NextInterval()
             .Should().Be(TimeSpan.FromSeconds(seconds));
+
+    /// <summary>A data feed is not opened again, so its area must not say that it is reconnecting.</summary>
+    [HubFact]
+    public async Task AFeedThatGaveUp_DoesNotPromiseToReconnect()
+    {
+        var frame = await Open(Feed).GetControlStream(Feed).Should().Within(10.Seconds())
+            .Match(c => c is MarkdownControl && !Shows(c, "content"));
+        AreaFrameClassifier.IsTransientFrame(frame as UiControl).Should().BeFalse(
+            "nothing opens the feed again, so the reader must see the error");
+    }
 
     [HubFact]
     public async Task AnOrdinaryFault_IsNotOpenedAgain()

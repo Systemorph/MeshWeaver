@@ -1054,7 +1054,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
                 // Render a visible error control into the area's slot; the full exception
                 // still logs at Error. This COMPLETES the render with a visible error —
                 // it does not hide the fault.
-                Observable.Return(RenderRenderingError(context, cleared, ex))
+                Observable.Return(RenderRenderingError(context, cleared, ex, reopens: IsRefusedRead(ex)))
                     // …unless a read in it GAVE UP on an unreachable owner (#10488): then the frame
                     // stands only until the area is rendered again from a fresh read.
                     .Concat(IsRefusedRead(ex)
@@ -1113,7 +1113,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
                 () => opens++ == 0 ? first : OpenAsViewer(reopen ?? (() => first)),
                 isDeadlineMiss: IsRefusedRead,
                 minInterval: reopenOptions.NextInterval(),
-                onReopen: (ex, _) => FailRendering(ex, area));
+                onReopen: (ex, _) => FailRendering(ex, area, reopens: true));
         });
 
     /// <summary>
@@ -1123,7 +1123,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// Error. Never swallows — this is what the GUI shows when a view/cell faults.
     /// </summary>
     private EntityStoreAndUpdates RenderRenderingError(
-        RenderingContext context, EntityStoreAndUpdates cleared, Exception ex)
+        RenderingContext context, EntityStoreAndUpdates cleared, Exception ex, bool reopens = false)
     {
         // context.Area is ALWAYS the resolved area name — the ctor resolves a null/empty
         // Reference.Area (a default-area URL) to the default area before building the
@@ -1204,7 +1204,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
 
         try
         {
-            var rendered = RenderArea(context, CreateRenderErrorControl(ex), cleared.Store);
+            var rendered = RenderArea(context, CreateRenderErrorControl(ex, reopens), cleared.Store);
             return new EntityStoreAndUpdates(
                 rendered.Store, cleared.Updates.Concat(rendered.Updates), Stream.StreamId);
         }
@@ -1226,7 +1226,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// the internal permission banner (issue #1182); every other fault keeps the generic
     /// error panel carrying the exception message so the cause stays visible.
     /// </summary>
-    private UiControl CreateRenderErrorControl(Exception ex)
+    private UiControl CreateRenderErrorControl(Exception ex, bool reopens = false)
     {
         // 🚨 A hub that is DEACTIVATING is a transient, self-declared-recoverable condition — the
         // exception's own message is "The address may reactivate (recycle / restart); retry to get
@@ -1242,9 +1242,9 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // the fresh activation (NamedAreaView + AreaStreamRetry, whose recycle policy already keeps
         // probing until the hub answers) — an event, not a poll, and not a resubscribe storm.
         //
-        // A read that gave up on an unreachable owner (#10488) shows the same frame, and there this
-        // host DOES bring the content back itself: see IsRefusedRead.
-        if (AreaErrorClassifier.IsHubDisposalRace(ex) || IsRefusedRead(ex))
+        // The same frame where the caller opens the read again (#10488, see IsRefusedRead): there this
+        // host DOES bring the content back itself. Never without that: it would promise what nobody does.
+        if (AreaErrorClassifier.IsHubDisposalRace(ex) || reopens)
             return new MarkdownControl(
                 $"**{this.Localize("error.areaReconnecting")}**\n\n{this.Localize("error.areaReconnectingHint")}")
             {
@@ -2288,7 +2288,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// placeholder. The client gets a control carrying the exception type + message, so the
     /// failure shows up on the GUI (and the test fails fast with the actual cause).
     /// </summary>
-    private void FailRendering(Exception ex, string? area)
+    private void FailRendering(Exception ex, string? area, bool reopens = false)
     {
         // Same classification as the top-level arm: a hub disposal race is routine lifecycle, not a
         // render fault, so it must not land on an error dashboard (#2255) — including the DI-scope
@@ -2303,7 +2303,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
                 area ?? "(default)", Hub.Address);
         else
             logger.LogWarning(ex, "Rendering failed for area {Area} on {Hub}", area ?? "(default)", Hub.Address);
-        SurfaceRenderError(ex, area, ownScopeDisposed);
+        SurfaceRenderError(ex, area, ownScopeDisposed, reopens);
     }
 
     /// <summary>
@@ -2312,12 +2312,12 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// <see cref="FailRendering(Exception, string?)"/> and of a faulted data feed; the caller has
     /// already logged. Nothing to do on a dead scope (see <see cref="RenderRenderingError"/>).
     /// </summary>
-    private void SurfaceRenderError(Exception ex, string? area, bool ownScopeDisposed)
+    private void SurfaceRenderError(Exception ex, string? area, bool ownScopeDisposed, bool reopens = false)
     {
         if (string.IsNullOrEmpty(area) || ownScopeDisposed)
             return;
 
-        var errorControl = CreateRenderErrorControl(ex);
+        var errorControl = CreateRenderErrorControl(ex, reopens);
         // The error frame IS the area's first visible control when it lands before any content, so
         // it is timed like one: composed now, delivered once the update has committed.
         if (string.Equals(area, resolvedArea, StringComparison.Ordinal))
