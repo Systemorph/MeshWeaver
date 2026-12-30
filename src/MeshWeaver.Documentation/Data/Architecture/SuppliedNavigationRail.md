@@ -88,6 +88,9 @@ index of the Space, with the page being read marked and only the groups on the r
 public interface INodeNavigationProvider
 {
     IObservable<NodeNavigation?>? GetNavigation(LayoutAreaHost host);
+
+    // The index for a page whose own type supplies none; not implemented = declined.
+    IObservable<NodeNavigation?>? GetNavigation(LayoutAreaHost host, string pagePath);
 }
 ```
 
@@ -280,7 +283,7 @@ assertions live.
 
 | Surface | How |
 |---|---|
-| A markdown page's Overview | automatic — `MarkdownOverviewLayoutArea` asks every registered provider, and falls back to the default index (the tree under the page's index root, `DefaultNodeNavigation`) when none claims the page |
+| A markdown page's Overview | automatic — `MarkdownOverviewLayoutArea` asks every registered provider, then the nearest page above that supplies an index ([below](#a-page-whose-own-type-supplies-none)), and falls back to the default index (the tree under the page's index root, `DefaultNodeNavigation`) when none claims the page |
 | A typed node's default Overview | automatic — `MeshNodeLayoutAreas.Overview` wraps the page with `MarkdownOverviewLayoutArea.WithIndexRail`, same providers, same default |
 | A layout that composes its own page | embed the standalone area by name: `new LayoutAreaControl(address, new LayoutAreaReference(MarkdownOverviewLayoutArea.SuppliedNavArea))` |
 
@@ -302,6 +305,35 @@ config.WithServices(services =>
 ```
 
 When several providers are registered, the first one that returns entries wins.
+
+## A page whose own type supplies none
+
+A registration reaches the pages of ONE node type, and the pages of a course are not all of one type:
+a handbook page may be plain Markdown. Such a page used to get the default index. The reader clicked an
+entry of the course index and the whole index was swapped: other entries, another order, headings per
+node type, everything open (MeshWeaver.Plugins#6800).
+
+So a type that registers a provider also declares it in its definition:
+
+```json
+"content": { "$type": "NodeTypeDefinition", "suppliesIndex": true, … }
+```
+
+A page whose own type registers no provider then takes the index of the **nearest page above it that has
+one**. A page above has one when its own type declares `suppliesIndex`, or when one of its direct
+children's types does: a course root is a Space or a Store page, and it is its lessons that make it a
+course. `InheritedNodeNavigation.Resolve` decides this from the rows the default index has loaded
+already, read as the viewer, so no further tree is read.
+
+- **The supplying page renders the index.** The rail embeds that page's `NodeNavigation` area with
+  `?page={path of the page being read}`, because the provider lives on that page's hub. The provider is
+  asked through `GetNavigation(host, pagePath)` and marks `pagePath`, never its own page.
+- **It may still decline.** The rail then shows the default index of the page being read.
+- **No rail is drawn until it is decided**, so the default index never flashes up first. The definition of
+  each node type is read once; a type that cannot be read counts as "supplies none", with a warning.
+- A page whose own type registers a provider is unchanged: it never looks above.
+
+Pinned by `IndexFromThePageAboveTest`.
 
 ## Related
 
