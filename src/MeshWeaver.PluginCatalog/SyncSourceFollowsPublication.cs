@@ -193,6 +193,7 @@ public static class SyncSourceFollowsPublication
             Subdirectory = decision.Subdirectory,
             LastSyncCommitSha = null,
             LastContentCommitSha = null,
+            LastWriteCommitSha = null,
             LastAttemptedCommitSha = null,
         };
     }

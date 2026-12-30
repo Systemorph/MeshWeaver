@@ -41,6 +41,21 @@ public interface INodeNavigationProvider
     /// </summary>
     /// <param name="host">The layout-area host rendering the page; its hub address IS the node path.</param>
     IObservable<NodeNavigation?>? GetNavigation(LayoutAreaHost host);
+
+    /// <summary>
+    /// The navigation for ANOTHER page, <paramref name="pagePath"/>, whose own type supplies none —
+    /// asked of the nearest page that does (<c>NodeTypeDefinition.SuppliesIndex</c>), on that page's
+    /// hub and for the viewer reading <paramref name="pagePath"/>. The position marker belongs to
+    /// <paramref name="pagePath"/>, never to the host's page. Declining is as for
+    /// <see cref="GetNavigation(LayoutAreaHost)"/>, and is what a provider that does not implement
+    /// this does.
+    /// </summary>
+    /// <param name="host">The host rendering the index, on the supplying page.</param>
+    /// <param name="pagePath">The page being read.</param>
+    IObservable<NodeNavigation?>? GetNavigation(LayoutAreaHost host, string pagePath)
+        => string.Equals(pagePath, host.Hub.Address.ToString(), System.StringComparison.Ordinal)
+            ? GetNavigation(host)
+            : null;
 }
 
 /// <summary>
@@ -70,6 +85,10 @@ public record NodeNavigation(string Title, IReadOnlyList<NodeNavigationEntry> En
     /// heading), each a link that reloads the page sorted that way. Empty offers no choice.
     /// </summary>
     public IReadOnlyList<MeshWeaver.Layout.NavSortOption> SortOptions { get; init; } = [];
+
+    /// <summary>The rows the default index was built from — the path to the page and the levels along
+    /// it, read as the viewer. <see cref="InheritedNodeNavigation"/> looks for a supplier among them.</summary>
+    internal IReadOnlyCollection<MeshWeaver.Mesh.MeshNode> LoadedRows { get; init; } = [];
 }
 
 /// <summary>

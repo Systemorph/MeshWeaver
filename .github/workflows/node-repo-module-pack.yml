@@ -1450,6 +1450,7 @@ jobs:
           [ -f "$MODULE_SET_CENSUS" ] || { echo "::error::the resolved build-logic ref carries no .github/scripts/module-set-census.py. The pack legs write the publication's assembly census onto their receipts and verify reads it (MeshWeaver#3732); when build-logic-ref is explicit, move it to a commit compatible with the loaded reusable workflow."; exit 1; }
           python3 "$MODULE_SET_CENSUS" --self-test
           python3 build-logic/.github/scripts/module-build-key.py --self-test
+          python3 build-logic/.github/scripts/module-builder-inputs.py --self-test
           python3 build-logic/.github/scripts/module-build-ledger.py --self-test
           # The object-store seam's rules — the degrade rule above all, which is the one that decides
           # whether a repo without our infra still builds. Executed on every run of every caller,
@@ -3995,11 +3996,28 @@ jobs:
           # (MeshWeaver#3732). It reaches the packer as --platform-app and the classification
           # script as its second argument, so one measurement decides both.
           PLATFORM_APP: ${{ inputs.platform-image-digest != '' && steps.refs.outputs.app || '' }}
+          PLATFORM_REF: ${{ inputs.platform-ref }}
         run: |
           set -euo pipefail
           bk() { python3 "$MODULE_PACK_BATCH" --state "$BATCH_STATE" "$@"; }
           mapfile -t modules < <(bk list --ok --where decision=build)
           [ "${#modules[@]}" -gt 0 ] || { echo "nothing to pack in this batch"; exit 0; }
+          # 🧰 WHAT THESE BUNDLES ARE BUILT WITH, recorded in every manifest (MeshWeaver.Plugins#7184): one hash over
+          # the builder's sources in the platform checkout and the `builderInputs` this repository declares. The
+          # packer comes from `platform-ref`, which may predate the flag: then the field is absent, and said. A
+          # record only — nothing gates on it.
+          builder=()
+          : > "$RUNNER_TEMP/builder-inputs.sha256"
+          tool_help="$(dotnet "$RUNNER_TEMP/pack-tool/MeshWeaver.Plugin.Build.dll" module-pack --help 2>&1 || true)"
+          if [[ "$tool_help" != *"usage:"*"module-pack"* ]]; then
+            echo "::warning title=Builder inputs not recorded::the module packer did not print its help, so it probably cannot start: ${tool_help:0:300}"
+          elif [[ "$tool_help" != *"--builder-inputs"* ]]; then
+            echo "::notice title=Builder inputs not recorded::the module packer of platform $PLATFORM_REF predates --builder-inputs; these bundles do not state what they were built with"
+          else
+            builder_inputs="$(python3 build-logic/.github/scripts/module-builder-inputs.py --platform meshweaver --repo .)"
+            echo "$builder_inputs" > "$RUNNER_TEMP/builder-inputs.sha256"
+            builder=(--builder-inputs "$builder_inputs")
+          fi
           own="$(bash "$GITHUB_WORKSPACE/meshweaver/.github/scripts/module-owned-platform.sh" "$GITHUB_WORKSPACE/src" ${PLATFORM_APP:+"$PLATFORM_APP"})"
           for MODULE in "${modules[@]}"; do
             PACKDIR="$(bk get --module "$MODULE" packdir)"
@@ -4108,6 +4126,7 @@ jobs:
                 --package-version "$VERSION" \
                 --min-mesh-version "$FLOOR" \
                 "${identity[@]}" \
+                ${builder[@]+"${builder[@]}"} \
                 --own-platform "$own" \
                 ${PLATFORM_APP:+--platform-app "$PLATFORM_APP"} \
                 --out "$RUNNER_TEMP/bundles/$MODULE"
@@ -4167,6 +4186,12 @@ jobs:
               jq -e '(.frameworkMvid // "") | test("^\\S+$")' "$manifest" > /dev/null \
                 || { echo "::error::the bundle states no framework identity (manifest .frameworkMvid is $(jq -c '.frameworkMvid' "$manifest")). It was built against SOMETHING; a bundle that cannot say what parks every consumer in 'up to date, identity could not be checked' forever (#3211). The pack step names the anchor — this manifest did not get it."; exit 1; }
               echo "built against: $(jq -r '.frameworkMvid' "$manifest")"
+              # What it was built WITH, read back off the bytes: exactly what the pack step computed, and
+              # absent exactly when that step said so.
+              builder_inputs="$(cat "$RUNNER_TEMP/builder-inputs.sha256")"
+              jq -e --arg b "$builder_inputs" '(.builderInputs // "") == $b' "$manifest" > /dev/null \
+                || { echo "::error::manifest builderInputs is $(jq -c '.builderInputs' "$manifest"), not '$builder_inputs', the hash of what this lane built it with"; exit 1; }
+              echo "built with: ${builder_inputs:-(not recorded)}"
               # A module bundle must NEVER carry a PLATFORM assembly beside its entry — it would
               # shadow the platform's own binary at the consumer (the same trap-door landing refuses
               # for the entry DLL). MODULE-OWNED MeshWeaver.* assemblies (their source lives in THIS

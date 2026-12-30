@@ -6,6 +6,7 @@ using System.Linq;
 using System.Reactive.Linq;
 using System.Text.Json;
 using MeshWeaver.Application.Styles;
+using MeshWeaver.Data;
 using MeshWeaver.Layout;
 using MeshWeaver.Layout.Composition;
 using MeshWeaver.Markdown;
@@ -45,16 +46,11 @@ public static class MarkdownOverviewLayoutArea
         // A module that OWNS this page may supply its own menu (a course lists the WHOLE course, not
         // the branch you are in). An @@ embed never gets a side menu, so its providers are not even
         // asked — no query is opened for a page that cannot show the result.
-        var suppliedStream = hideHeader
-            ? Observable.Return<NodeNavigation?>(null)
-            : SuppliedNavigation(host);
-
-        // Core's default when nothing is supplied: the tree under the page's index root
-        // (DefaultNodeNavigation) — the same index on every page of a document tree, the reader's
-        // position marked. Not opened for an embed either.
-        var defaultStream = hideHeader
-            ? Observable.Return<NodeNavigation?>(null)
-            : DefaultNodeNavigation.Observe(host);
+        // Failing that, the nearest page above that supplies an index, then core's default: the tree
+        // under the page's index root (ObserveIndex).
+        var indexStream = hideHeader
+            ? Observable.Return(PageIndex.None)
+            : ObserveIndex(host);
 
         // The node's PARTITION ROOT, for the header icon's package-mark inheritance (#2075 item 2).
         // Starts null and never gates: a page that inherits nothing renders exactly as before.
@@ -76,9 +72,9 @@ public static class MarkdownOverviewLayoutArea
             .Switch();
 
         return host.Workspace.GetMeshNodeStream()
-            .CombineLatest(permissionsStream, defaultStream, suppliedStream,
+            .CombineLatest(permissionsStream, indexStream,
                 partitionRootStream, renderedStream,
-                (node, perms, defaultNavigation, supplied, partitionRoot, renderedHtml) =>
+                (node, perms, index, partitionRoot, renderedHtml) =>
             {
                 var canComment = perms.HasFlag(Permission.Comment) || perms.HasFlag(Permission.Update);
                 var canEdit = perms.HasFlag(Permission.Update);
@@ -88,12 +84,7 @@ public static class MarkdownOverviewLayoutArea
                 // and when there is nothing to index (no sub-nodes, no siblings). A module's own
                 // index wins over the default; the default keeps docs and spaces looking the same
                 // on their root page and gives every sub-page the index it used to lose.
-                if (hideHeader)
-                    return (UiControl?)content;
-                var navigation = supplied is { Entries.Count: > 0 } ? supplied : defaultNavigation;
-                return (UiControl?)(navigation is { Entries.Count: > 0 }
-                    ? BuildWithSubNodeNav(host, content, navigation)
-                    : content);
+                return (UiControl?)(index.HasRail ? BuildWithIndex(host, content, index) : content);
             });
     }
 
@@ -140,14 +131,60 @@ public static class MarkdownOverviewLayoutArea
     /// page: unlike the Overview there is no default-child-list fallback here, because the layouts
     /// that embed this render their own content and only want the course index.
     /// </summary>
+    /// <remarks>With <see cref="PageParameter"/> it is the index of ANOTHER page, one whose own type
+    /// supplies none: the providers are asked for that page, and when they decline it the menu is
+    /// core's default index of that page — its rail shows this area and nothing else.</remarks>
     [System.ComponentModel.Browsable(false)]
     public static IObservable<UiControl?> SuppliedNavigationMenu(LayoutAreaHost host, RenderingContext _)
-        => SuppliedNavigation(host)
+    {
+        var own = host.Hub.Address.ToString();
+        var asked = host.Reference.HasParameter(PageParameter)
+            ? host.Reference.GetParameterValue(PageParameter)?.Trim('/') : null;
+        if (string.IsNullOrEmpty(asked) || string.Equals(asked, own, StringComparison.Ordinal))
+            return (SuppliedNavigation(host, own)?.StartWithInline((NodeNavigation?)null)
+                    ?? Observable.Return<NodeNavigation?>(null))
+                .Select(supplied => Menu(supplied, own, true));
+        return (SuppliedNavigation(host, asked) ?? Observable.Return<NodeNavigation?>(null))
+            .Select(supplied => supplied is { Entries.Count: > 0 } ? supplied : null)
+            // A provider that stays silent counts as declining; its late answer still lands.
+            .DegradeIfNoFirstEmission(null,
+                failure => host.Hub.ServiceProvider.GetService<ILoggerFactory>()
+                    ?.CreateLogger("MeshWeaver.Graph.NodeNavigation")
+                    .LogWarning("No index for {Path} yet — showing the default one. {Reason}", asked, failure.Message),
+                host.Hub, own, $"the index of {asked}")
+            // Declining again is no news: the default index keeps its one subscription.
+            .DistinctUntilChanged()
             .Select(supplied => supplied is { Entries.Count: > 0 }
-                ? (UiControl?)SuppliedNavigationRail.Render(
-                    SuppliedNavigationRail.Plan(supplied, host.Hub.Address.ToString()), 240, true,
-                    DefaultNodeNavigation.IndexRoot(host.Hub.Address.ToString()))
-                : null);
+                ? Observable.Return<NodeNavigation?>(supplied)
+                : DefaultNodeNavigation.Observe(host, asked))
+            .Switch()
+            // Non-collapsible, as every index rail: the splitter pane owns resize and collapse.
+            .Select(navigation => Menu(navigation, asked, false));
+
+        static UiControl? Menu(NodeNavigation? navigation, string page, bool collapsible)
+            => navigation is { Entries.Count: > 0 }
+                ? SuppliedNavigationRail.Render(SuppliedNavigationRail.Plan(navigation, page), 240, collapsible,
+                    DefaultNodeNavigation.IndexRoot(page))
+                : null;
+    }
+
+    /// <summary>The parameter of <see cref="SuppliedNavArea"/> that names the page to index.</summary>
+    public const string PageParameter = "page";
+
+    /// <summary>The <see cref="SuppliedNavArea"/> reference for <paramref name="page"/>'s index,
+    /// carrying the page's own "Load more" and sort choices for a default index. Pure.</summary>
+    /// <param name="page">The page being read.</param>
+    /// <param name="reference">The reference that page is rendered with.</param>
+    internal static LayoutAreaReference IndexReference(string page, LayoutAreaReference reference)
+    {
+        var parameters = new[] { DefaultNodeNavigation.MoreParameter, DefaultNodeNavigation.SortParameter }
+            .Where(reference.HasParameter)
+            .Select(name => (Name: name, Value: reference.GetParameterValue(name)))
+            .Where(p => !string.IsNullOrEmpty(p.Value))
+            .Prepend((Name: PageParameter, Value: page))
+            .Select(p => $"{p.Name}={Uri.EscapeDataString(p.Value!)}");
+        return new LayoutAreaReference(SuppliedNavArea) { Id = "?" + string.Join("&", parameters) };
+    }
 
     /// <summary>
     /// One folder of the left-hand index, opened on demand (<see cref="SuppliedNavigationRail.FolderArea"/>):
@@ -190,25 +227,34 @@ public static class MarkdownOverviewLayoutArea
     {
         if (MeshNodeLayoutAreas.IsEmbedded(host))
             return page;
-        return page.CombineLatest(DefaultNodeNavigation.Observe(host), SuppliedNavigation(host),
-            (content, defaultNavigation, supplied) =>
-            {
-                if (content is null)
-                    return content;
-                var navigation = supplied is { Entries.Count: > 0 } ? supplied : defaultNavigation;
-                return navigation is { Entries.Count: > 0 }
-                    ? BuildWithSubNodeNav(host, content, navigation)
-                    : content;
-            });
+        return page.CombineLatest(ObserveIndex(host),
+            (content, index) => content is not null && index.HasRail
+                ? BuildWithIndex(host, content, index)
+                : content);
+    }
+
+    /// <summary>
+    /// The index of the host's page: what a provider on the page's own type supplies, else what the
+    /// nearest page above supplies (<see cref="InheritedNodeNavigation"/>), else core's default tree.
+    /// </summary>
+    private static IObservable<PageIndex> ObserveIndex(LayoutAreaHost host)
+    {
+        var defaultIndex = DefaultNodeNavigation.Observe(host);
+        return SuppliedNavigation(host, host.Hub.Address.ToString()) is { } supplied
+            // Always emit, immediately: the page is combined with this, so a provider that stayed
+            // silent would hold the whole page back.
+            ? defaultIndex.CombineLatest(supplied.StartWithInline((NodeNavigation?)null),
+                (fallback, own) => new PageIndex(own is { Entries.Count: > 0 } ? own : fallback))
+            : InheritedNodeNavigation.Observe(host, defaultIndex);
     }
 
     /// <summary>
     /// Asks each registered <see cref="INodeNavigationProvider"/> for this page's navigation, first
-    /// one that claims it wins. A provider that declines — synchronously by returning null, or
-    /// reactively by emitting null / no entries — leaves core's default child list in place, and one
+    /// one that claims it wins; null when none has an answer to give. A provider that declines —
+    /// synchronously by returning null, or reactively by emitting null / no entries — leaves core's default child list in place, and one
     /// that throws is logged and skipped: a module's navigation is a nicety, the page is not.
     /// </summary>
-    private static IObservable<NodeNavigation?> SuppliedNavigation(LayoutAreaHost host)
+    private static IObservable<NodeNavigation?>? SuppliedNavigation(LayoutAreaHost host, string page)
     {
         var logger = host.Hub.ServiceProvider.GetService<ILoggerFactory>()
             ?.CreateLogger("MeshWeaver.Graph.NodeNavigation");
@@ -218,34 +264,32 @@ public static class MarkdownOverviewLayoutArea
             IObservable<NodeNavigation?>? stream;
             try
             {
-                stream = provider.GetNavigation(host);
+                stream = provider.GetNavigation(host, page);
             }
             catch (Exception ex)
             {
                 logger?.LogWarning(ex, "Navigation provider {Provider} threw for {Path} — using the default child list",
-                    provider.GetType().Name, host.Hub.Address);
+                    provider.GetType().Name, page);
                 continue;
             }
             if (stream is null)
                 continue;
             var declined = provider.GetType().Name;
             streams.Add(stream
-                // Always emit, immediately: the stream is CombineLatest'd with the node and
-                // permission streams, so one that stayed silent would hold the whole page back.
-                .StartWithInline((NodeNavigation?)null)
                 .Catch((Exception ex) =>
                 {
                     logger?.LogWarning(ex, "Navigation provider {Provider} faulted for {Path} — using the default child list",
-                        declined, host.Hub.Address);
+                        declined, page);
                     return Observable.Return<NodeNavigation?>(null);
                 }));
         }
 
         return streams.Count switch
         {
-            0 => Observable.Return<NodeNavigation?>(null),
+            0 => null,
             1 => streams[0],
-            _ => Observable.CombineLatest(streams)
+            // One silent provider must not hold back the others.
+            _ => Observable.CombineLatest(streams.Select(s => s.StartWithInline((NodeNavigation?)null)))
                 .Select(supplied => supplied.FirstOrDefault(n => n is { Entries.Count: > 0 })),
         };
     }
@@ -271,14 +315,21 @@ public static class MarkdownOverviewLayoutArea
     /// Either way the same rail renders it, so a course and a document tree read alike.
     /// </summary>
     internal static UiControl BuildWithSubNodeNav(LayoutAreaHost host, UiControl content, NodeNavigation navigation)
+        => BuildWithIndex(host, content, new PageIndex(navigation));
+
+    private static UiControl BuildWithIndex(LayoutAreaHost host, UiControl content, PageIndex index)
     {
         // Rendered by the shared rail, whose shape is pinned by SuppliedNavigationRail's tests.
         // The nav renders NON-collapsible: the Splitter below owns both resize and collapse.
-        var nav = SuppliedNavigationRail.Render(
-            SuppliedNavigationRail.Plan(navigation, host.Hub.Address.ToString()), 240, false,
-            // Explorer and search in one place. The box searches the page's SPACE (its first path
-            // segment) — never the supplied index's own root, which may be a course inside it.
-            DefaultNodeNavigation.IndexRoot(host.Hub.Address.ToString()));
+        var page = host.Hub.Address.ToString();
+        UiControl nav = index.Supplier is { } supplier
+            // Another page's index: that page's hub holds the provider, so it renders the menu.
+            ? Controls.LayoutArea(new Address(supplier), IndexReference(page, host.Reference)).WithShowProgress(false)
+            : SuppliedNavigationRail.Render(
+                SuppliedNavigationRail.Plan(index.Navigation!, page), 240, false,
+                // Explorer and search in one place. The box searches the page's SPACE (its first path
+                // segment) — never the supplied index's own root, which may be a course inside it.
+                DefaultNodeNavigation.IndexRoot(page));
 
         // A SPLITTER, not a Stack: the divider is a real, draggable resize handle
         // (FluentMultiSplitter, client-side), and its collapse arrow replaces the rail's own toggle.
