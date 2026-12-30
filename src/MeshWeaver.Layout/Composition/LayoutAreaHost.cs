@@ -77,7 +77,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// inherited by every hosted hub, so its lifetime is the mesh's, not this hub's: the captured
     /// instance is exactly the object a late <c>Hub.ServiceProvider.GetService&lt;AccessService&gt;()</c>
     /// would return — except that the late resolve THROWS once another thread has disposed this hub's
-    /// scope. The render error arm (<see cref="FailRendering(Exception, string?)"/>) runs off the hub
+    /// scope. The render error arm (<see cref="FailRendering(Exception, string?, bool)"/>) runs off the hub
     /// and localises its placeholder, so a resolve there raced the scope's disposal, lost, and threw
     /// out of an Rx error arm onto a pool thread: exit 134 in MeshWeaver.AI.Test (Plugins run
     /// 36267738287). The probe in front of it cannot close that window — it is a check-then-act on a
@@ -156,6 +156,8 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // the LayoutAreaHost is cached and reused across requests (e.g., in Orleans grains).
         var accessService = workspace.Hub.ServiceProvider.GetService<AccessService>();
         ViewerAccess = accessService;
+        reopenOptions = workspace.Hub.ServiceProvider.GetService<AreaReadReopenOptions>()
+                        ?? AreaReadReopenOptions.Default;
         // Mesh-lifetime too (registered by AddIoPools on the root) — captured here for the same reason
         // as ViewerAccess: ScheduleRenderSubscribe runs on late render paths, which must never ask a
         // scope that may already be disposed.
@@ -1026,9 +1028,11 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     internal IObservable<EntityStoreAndUpdates> RenderObservable(
         RenderingContext context,
         IObservable<object?> generator,
-        EntityStore store)
+        EntityStore store,
+        Func<IObservable<object?>>? reopen = null)
     {
         var cleared = DisposeExistingAreas(store, context);
+        var opened = Scheduler.Default.Now;
         return generator
             .DistinctUntilChanged()
             .Scan(cleared, (acc, view) =>
@@ -1050,8 +1054,67 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
                 // Render a visible error control into the area's slot; the full exception
                 // still logs at Error. This COMPLETES the render with a visible error —
                 // it does not hide the fault.
-                Observable.Return(RenderRenderingError(context, cleared, ex)));
+                Observable.Return(RenderRenderingError(context, cleared, ex, reopens: IsRefusedRead(ex)))
+                    // …unless a read in it GAVE UP on an unreachable owner (#10488): then the frame
+                    // stands only until the area is rendered again from a fresh read.
+                    .Concat(IsRefusedRead(ex)
+                        ? AfterReopenInterval(opened).SelectMany(_ =>
+                            RenderObservable(context, OpenAsViewer(reopen ?? (() => generator)), store, reopen))
+                        : Observable.Empty<EntityStoreAndUpdates>()));
     }
+
+    /// <summary>
+    /// 🚨 <b>A read that gave up is asked again (#10488).</b> A read inside an area ends with
+    /// <see cref="MeshWeaver.Data.Serialization.SyncStreamOwnerRefusedException"/> after about 8 s
+    /// without a way to the node's owner. That is a temporary condition, but nothing outside this
+    /// host can act on it: the viewer's own area stream is healthy and only delivers the frame this
+    /// host renders. An area that ended its render there kept that frame until the page was reloaded.
+    ///
+    /// <para>Bounded like the viewer-side re-open (<see cref="AreaStreamReopen"/>): only this fault,
+    /// and at most one open per <see cref="AreaReadReopenOptions.MinInterval"/>, measured from the
+    /// previous open, plus a random part so that the areas of one outage do not all read again in the
+    /// same second. It ends with the area, because it is part of the area's own subscription.</para>
+    /// </summary>
+    private static bool IsRefusedRead(Exception ex)
+        => ExceptionChain.Contains<MeshWeaver.Data.Serialization.SyncStreamOwnerRefusedException>(ex);
+
+    // Read while the host is built: the fault path can run on a scope that is already disposed.
+    private readonly AreaReadReopenOptions reopenOptions;
+
+    private IObservable<long> AfterReopenInterval(DateTimeOffset opened)
+    {
+        var wait = opened + reopenOptions.NextInterval() - Scheduler.Default.Now;
+        return Observable.Timer(wait < TimeSpan.Zero ? TimeSpan.Zero : wait);
+    }
+
+    /// <summary>
+    /// Opens a read again as the VIEWER this host renders for. A re-open runs on a timer thread, whose
+    /// ambient identity is that of whoever delivered the fault — possibly the system's.
+    /// </summary>
+    private IObservable<T> OpenAsViewer<T>(Func<IObservable<T>> open)
+        => Observable.Create<T>(observer =>
+        {
+            using (ViewerAccess?.SwitchAccessContext(ViewerContext))
+                return open().Subscribe(observer);
+        });
+
+    /// <summary>
+    /// The NESTED-area half of <see cref="IsRefusedRead"/>: shows the reconnecting frame in
+    /// <paramref name="area"/> and opens the read again. Every other fault passes through.
+    /// </summary>
+    /// <param name="first">The read as this render opened it.</param>
+    /// <param name="reopen">Opens a new one; <c>null</c> subscribes <paramref name="first"/> again.</param>
+    /// <param name="area">The area that shows the frame meanwhile.</param>
+    private IObservable<T> ReopenRefusedReads<T>(IObservable<T> first, Func<IObservable<T>>? reopen, string area)
+        => Observable.Defer(() =>
+        {
+            var opens = 0;
+            return AreaStreamReopen.ReopenOnDeadlineMiss(
+                () => opens++ == 0 ? first : OpenAsViewer(reopen ?? (() => first)),
+                isDeadlineMiss: IsRefusedRead,
+                minInterval: reopenOptions.NextInterval(),
+                onReopen: (ex, _) => FailRendering(ex, area, reopens: true));
+        });
 
     /// <summary>
     /// Terminal, VISIBLE outcome of a top-level area render that threw: renders an error
@@ -1060,7 +1123,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// Error. Never swallows — this is what the GUI shows when a view/cell faults.
     /// </summary>
     private EntityStoreAndUpdates RenderRenderingError(
-        RenderingContext context, EntityStoreAndUpdates cleared, Exception ex)
+        RenderingContext context, EntityStoreAndUpdates cleared, Exception ex, bool reopens = false)
     {
         // context.Area is ALWAYS the resolved area name — the ctor resolves a null/empty
         // Reference.Area (a default-area URL) to the default area before building the
@@ -1141,7 +1204,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
 
         try
         {
-            var rendered = RenderArea(context, CreateRenderErrorControl(ex), cleared.Store);
+            var rendered = RenderArea(context, CreateRenderErrorControl(ex, reopens), cleared.Store);
             return new EntityStoreAndUpdates(
                 rendered.Store, cleared.Updates.Concat(rendered.Updates), Stream.StreamId);
         }
@@ -1157,13 +1220,13 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
 
     /// <summary>
     /// The visible control a faulted render surfaces (both the top-level Catch and the
-    /// nested-area <see cref="FailRendering(Exception, string?)"/> path). An access DENIAL
+    /// nested-area <see cref="FailRendering(Exception, string?, bool)"/> path). An access DENIAL
     /// renders the standard localized access-denied presentation — the same
     /// <c>error.accessDenied</c> copy the pages and layout areas use — instead of leaking
     /// the internal permission banner (issue #1182); every other fault keeps the generic
     /// error panel carrying the exception message so the cause stays visible.
     /// </summary>
-    private UiControl CreateRenderErrorControl(Exception ex)
+    private UiControl CreateRenderErrorControl(Exception ex, bool reopens = false)
     {
         // 🚨 A hub that is DEACTIVATING is a transient, self-declared-recoverable condition — the
         // exception's own message is "The address may reactivate (recycle / restart); retry to get
@@ -1178,7 +1241,10 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // recovers the area is the CLIENT's own subscription terminating and re-subscribing against
         // the fresh activation (NamedAreaView + AreaStreamRetry, whose recycle policy already keeps
         // probing until the hub answers) — an event, not a poll, and not a resubscribe storm.
-        if (AreaErrorClassifier.IsHubDisposalRace(ex))
+        //
+        // The same frame where the caller opens the read again (#10488, see IsRefusedRead): there this
+        // host DOES bring the content back itself. Never without that: it would promise what nobody does.
+        if (AreaErrorClassifier.IsHubDisposalRace(ex) || reopens)
             return new MarkdownControl(
                 $"**{this.Localize("error.areaReconnecting")}**\n\n{this.Localize("error.areaReconnectingHint")}")
             {
@@ -1247,6 +1313,15 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     internal IObservable<EntityStoreAndUpdates> RenderAreaObservable(
         RenderingContext context, IObservable<object?> generator, EntityStore store)
         => RenderObservable(context, generator, store);
+
+    /// <summary>
+    /// The same for a generator that can be OPENED AGAIN: after a read in it gave up, the area is
+    /// rendered from a new call of <paramref name="open"/> (#10488). The first call is made here, so a
+    /// generator that throws still throws to the caller.
+    /// </summary>
+    internal IObservable<EntityStoreAndUpdates> RenderReopenableArea(
+        RenderingContext context, Func<IObservable<object?>> open, EntityStore store)
+        => RenderObservable(context, open(), store, open);
 
     /// <summary>
     /// Reactive render of a top-level area whose generator is an observable of
@@ -2160,7 +2235,8 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // observable emits, lets the data Patch land before the control Patch.
         var ret = DisposeExistingAreas(store, context);
         RegisterForDisposal(context.Parent?.Area ?? context.Area,
-            ScheduleRenderSubscribe(generator.Invoke(this, context, ret.Store))
+            ScheduleRenderSubscribe(ReopenRefusedReads(
+                    generator.Invoke(this, context, ret.Store), () => generator.Invoke(this, context, ret.Store), context.Area))
                 // 🚨 NEVER ON THE MAIN HUB. This nested-area subscribe is reached both from the
                 // (already off-hub) top-level render AND from UpdateArea, which runs on the owning
                 // hub's ACTION BLOCK (Stream.Update → UpdateStreamRequest). Subscribing the nested
@@ -2183,9 +2259,9 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // Observable.FromAsync), flatten to the inner control stream, and feed
         // UpdateArea on each emission.
         RegisterForDisposal(context.Parent?.Area ?? context.Area,
-            ScheduleRenderSubscribe(
+            ScheduleRenderSubscribe(ReopenRefusedReads(
                     FromViewBuilder(ct => asyncGenerator.Invoke(this, context, store, ct))
-                        .Switch())
+                        .Switch(), null, context.Area))
                 // 🚨 NEVER ON THE MAIN HUB — see the ViewStream<T> overload above. Subscribe the
                 // nested generator off the owning hub's action block so its in-render mesh work never
                 // wedges the hub turn (UpdateArea re-marshals emissions back via hub.Post), on the
@@ -2212,7 +2288,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     /// placeholder. The client gets a control carrying the exception type + message, so the
     /// failure shows up on the GUI (and the test fails fast with the actual cause).
     /// </summary>
-    private void FailRendering(Exception ex, string? area)
+    private void FailRendering(Exception ex, string? area, bool reopens = false)
     {
         // Same classification as the top-level arm: a hub disposal race is routine lifecycle, not a
         // render fault, so it must not land on an error dashboard (#2255) — including the DI-scope
@@ -2227,21 +2303,21 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
                 area ?? "(default)", Hub.Address);
         else
             logger.LogWarning(ex, "Rendering failed for area {Area} on {Hub}", area ?? "(default)", Hub.Address);
-        SurfaceRenderError(ex, area, ownScopeDisposed);
+        SurfaceRenderError(ex, area, ownScopeDisposed, reopens);
     }
 
     /// <summary>
     /// Replaces the control at <paramref name="area"/> with the localized error frame for
     /// <paramref name="ex"/> and stops the progress spinner. The visible half of
-    /// <see cref="FailRendering(Exception, string?)"/> and of a faulted data feed; the caller has
+    /// <see cref="FailRendering(Exception, string?, bool)"/> and of a faulted data feed; the caller has
     /// already logged. Nothing to do on a dead scope (see <see cref="RenderRenderingError"/>).
     /// </summary>
-    private void SurfaceRenderError(Exception ex, string? area, bool ownScopeDisposed)
+    private void SurfaceRenderError(Exception ex, string? area, bool ownScopeDisposed, bool reopens = false)
     {
         if (string.IsNullOrEmpty(area) || ownScopeDisposed)
             return;
 
-        var errorControl = CreateRenderErrorControl(ex);
+        var errorControl = CreateRenderErrorControl(ex, reopens);
         // The error frame IS the area's first visible control when it lands before any content, so
         // it is timed like one: composed now, delivered once the update has committed.
         if (string.Equals(area, resolvedArea, StringComparison.Ordinal))
@@ -2354,7 +2430,8 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // (no await in hub-reachable code, never Observable.FromAsync) and feed
         // UpdateArea once it resolves.
         RegisterForDisposal(context.Parent?.Area ?? context.Area,
-            ScheduleRenderSubscribe(FromViewBuilder(ct => generator.Invoke(this, context, ct)))
+            ScheduleRenderSubscribe(ReopenRefusedReads(
+                    FromViewBuilder(ct => generator.Invoke(this, context, ct)), null, context.Area))
                 // 🚨 NEVER ON THE MAIN HUB — subscribe off the owning hub's action block (this path is
                 // reachable via UpdateArea on the hub turn), on the drainable Layout pool so teardown
                 // joins it. See the ViewStream<T> overload above.
@@ -2371,10 +2448,10 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // and feed UpdateArea. Switch() keeps only the latest definition's resolution
         // in flight.
         RegisterForDisposal(context.Area,
-            ScheduleRenderSubscribe(
+            ScheduleRenderSubscribe(ReopenRefusedReads(
                     generator
                         .Select(vd => FromViewBuilder(ct => vd.Invoke(this, context, ct)))
-                        .Switch())
+                        .Switch(), null, context.Area))
                 // 🚨 NEVER ON THE MAIN HUB — subscribe off the owning hub's action block, on the
                 // drainable Layout pool so teardown joins it. See above.
                 .Subscribe(view => UpdateArea(context, view!), ex => FailRendering(ex, context.Area)));
@@ -2406,7 +2483,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         var ret = DisposeExistingAreas(store, context);
         RegisterForDisposal(
             context.Area,
-            ScheduleRenderSubscribe(generator.DistinctUntilChanged())
+            ScheduleRenderSubscribe(ReopenRefusedReads(generator.DistinctUntilChanged(), null, context.Area))
                 // 🚨 NEVER ON THE MAIN HUB — subscribe off the owning hub's action block, on the
                 // drainable Layout pool so teardown joins it. This container/dialog sub-area path is
                 // reached from UpdateArea on the hub turn, so a nested generator that queries in-render
