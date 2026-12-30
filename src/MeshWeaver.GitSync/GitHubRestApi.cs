@@ -307,6 +307,9 @@ internal sealed record GitHubWireReferenceUpdate(string Sha, bool Force);
 
 internal sealed record GitHubWireCommit(string Sha, GitHubWireObject Tree);
 
+/// <summary>One row of <c>GET /repos/{owner}/{repo}/commits</c>; only its sha is read.</summary>
+internal sealed record GitHubWireCommitRow(string Sha);
+
 internal sealed record GitHubWireSignature(string Name, string Email, string Date);
 
 internal sealed record GitHubWireNewCommit(

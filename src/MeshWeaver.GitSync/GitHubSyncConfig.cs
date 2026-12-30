@@ -157,6 +157,18 @@ public record GitHubSyncConfig
     [Browsable(false)]
     public string? LastContentCommitSha { get; init; }
 
+    /// <summary>
+    /// 🚨 <b>The commit an import last BEGAN to write into the mesh</b>, stamped before its first write
+    /// (MeshWeaver#10258). <see cref="LastSyncCommitSha"/> says what landed whole; an import that failed
+    /// part of the way, held something back, or died with its process leaves newer content behind that
+    /// baseline. When the newest commit is held for its platform floor, an older one is imported only if
+    /// it contains this commit as well as the baseline, so that content is never replaced by older content.
+    /// Null on a source no import has written since the field exists. Set by the sync operation; not
+    /// user-editable.
+    /// </summary>
+    [Browsable(false)]
+    public string? LastWriteCommitSha { get; init; }
+
     /// <summary>The commit that describes the content this source put into the mesh:
     /// <see cref="LastContentCommitSha"/> when a held retirement keeps the baseline behind, else
     /// <see cref="LastSyncCommitSha"/>.</summary>

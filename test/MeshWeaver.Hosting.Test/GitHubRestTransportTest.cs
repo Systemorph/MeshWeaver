@@ -388,6 +388,17 @@ public class GitHubRestTransportTest
         Assert.False(await Run(Client(pools, gh).IsAncestor(Repo, "a1", "main", "t")));
     }
 
+    [Fact]
+    public async Task CommitsTouchingAFile_AreListedNewestFirst()
+    {
+        var gh = new FakeGitHub().On("GET", R + "/commits?sha=h1&path=Pkg%2Fmesh-floor.lock&per_page=30",
+            Json("""[{"sha":"c3","commit":{"message":"x"}},{"sha":"c2"}]"""));
+        using var pools = new IoPoolRegistry();
+
+        Assert.Equal(["c3", "c2"],
+            await Run(Client(pools, gh).ListCommitsTouching(Repo, "Pkg/mesh-floor.lock", "h1", "t")));
+    }
+
     // ── branches & pull requests ─────────────────────────────────────────────
 
     [Fact]

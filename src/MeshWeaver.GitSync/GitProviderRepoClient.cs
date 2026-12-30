@@ -76,6 +76,11 @@ public sealed class GitProviderRepoClient : IGitHubRepoClient
         => Route(repositoryUrl, c => c.IsAncestor(repositoryUrl, ancestorSha, descendantRef, accessToken));
 
     /// <inheritdoc />
+    public IObservable<IReadOnlyList<string>> ListCommitsTouching(
+        string repositoryUrl, string filePath, string headSha, string accessToken)
+        => Route(repositoryUrl, c => c.ListCommitsTouching(repositoryUrl, filePath, headSha, accessToken));
+
+    /// <inheritdoc />
     /// <remarks>A URL a hosting provider claims answers null ("unknown"): the GitHub rename lookup
     /// does not apply to it, and <see cref="GitHubRepoIdentityResolver"/> never resolves one.</remarks>
     public IObservable<RepoIdentity?> GetCanonicalRepository(string repositoryUrl, string accessToken)
