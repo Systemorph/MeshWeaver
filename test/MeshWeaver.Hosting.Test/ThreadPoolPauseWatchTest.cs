@@ -149,8 +149,9 @@ public class ThreadPoolPauseWatchTest
                 .Take(1)
                 .Should().Within(TestTimeouts.Convergence).Match(
                     line => line.Contains("its threads were blocked or in long work", StringComparison.Ordinal)
+                        && line.Contains(" cpu=", StringComparison.Ordinal) && line.Contains(" hubWork=0.00s", StringComparison.Ordinal)
                         && line.Contains("[READRECHECK] since start:", StringComparison.Ordinal),
-                    "every worker was parked while the heartbeat thread ran on time, and the read re-checks are printed beside it", ct);
+                    "every worker was parked while the heartbeat thread ran on time; processor time, hub work and the read re-checks are printed", ct);
         }
         finally
         {

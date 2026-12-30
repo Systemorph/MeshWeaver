@@ -326,6 +326,7 @@ public class MessageService : IMessageService
         this.logger = logger;
         this.hub = hub;
         requestFates = (hub as MessageHub)?.RequestFates;
+        workTimes = hub.ServiceProvider.GetService(typeof(HubWorkTimes)) as HubWorkTimes;
 
         // Per-hub TaskScheduler. Default = TaskScheduler.Default (thread pool) so
         // hosted hubs are independent actors regardless of where they were created.
@@ -353,6 +354,10 @@ public class MessageService : IMessageService
 
 
     private readonly ITimer? startupTimer;
+
+    // Only a process that arms the heartbeat registers it; everywhere else both stay null.
+    private readonly HubWorkTimes? workTimes;
+    private HubWorkTimes.Drain? timedDrain;
 
 
     void IMessageService.Start()
@@ -1829,14 +1834,23 @@ public class MessageService : IMessageService
             Interlocked.Increment(ref drainsInFlight);
         }
         IDisposable? tracked = null;
+        // The disposal lane has threads of its own; what is timed is the time taken from the pool.
+        var timed = lane is null ? workTimes?.Enter(!ReferenceEquals(turnScheduler, TaskScheduler.Default)) : null;
+        Volatile.Write(ref timedDrain, timed);
         try
         {
             tracked = lane?.TrackDrain(Address.ToString(), () => currentlyExecutingMessageType);
-            DrainLoop();
+            DrainLoop(timed);
         }
         finally
         {
             HubTurn.Leave();
+            if (timed is not null)
+            {
+                // Before the slot is given back: the hub's next drain may have started already and own the field.
+                Interlocked.CompareExchange(ref timedDrain, null, timed);
+                timed.Leave();
+            }
             tracked?.Dispose();
             Interlocked.Decrement(ref drainsInFlight);
         }
@@ -1917,7 +1931,7 @@ public class MessageService : IMessageService
     // worker ownership, not the message backlog or any handler's execution time.
     private const int MaxSynchronousTurnsPerDrain = 64;
 
-    private void DrainLoop()
+    private void DrainLoop(HubWorkTimes.Drain? timed)
     {
         for (var synchronousTurns = 0; synchronousTurns < MaxSynchronousTurnsPerDrain; synchronousTurns++)
         {
@@ -1934,6 +1948,7 @@ public class MessageService : IMessageService
             var turn = queued.Run;
             // Work this turn starts can name its message; see HubTurn. The next turn overwrites it.
             HubTurn.Enter(queued.Delivery);
+            timed?.NextTurn(queued.Delivery.Message?.GetType());
             // The DEQUEUE stamp. Incremented here rather than at handler completion so a turn that
             // never reaches a handler still moves it — that gap is what makes a pump that never
             // started indistinguishable from one wedged in a handler when only turnsCompleted is
@@ -2839,6 +2854,8 @@ public class MessageService : IMessageService
         // own cannot be looking at a half-written stamp it might erase.
         Interlocked.Exchange(ref currentlyExecutingStampOwner, generation);
         currentlyExecutingMessageType = delivery.Message.GetType().Name;
+        // The queue held a message of another process as raw JSON; here it is unpacked.
+        Volatile.Read(ref timedDrain)?.Name(delivery.Message.GetType());
         Interlocked.Exchange(ref currentlyExecutingStartedTicks, Stopwatch.GetTimestamp());
         return new ExecutingTurnStamp(this, generation);
     }

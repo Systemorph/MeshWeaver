@@ -407,6 +407,29 @@ In the last two cases the line ends with the census of what was queued, at most 
 The line does not name the blocked frame: that needs a dump, which stops the process, and stays with
 `[POOLSTALL]`. `ThreadPoolPauseWatchTest` pins each cause.
 
+The end of the line says whether the processors were busy during the pause, and what the hubs did in it.
+"Threads were held" does not tell computing from waiting, and does not say for whom:
+
+| Field | What it says |
+|---|---|
+| `cpu=1.20s of 9.00s processors=4` | processor time the process used, and what it could have used: the time measured × the processors. The time runs from the last probe that started on time to the look that found the late one started, so it is up to half a second longer than the pause |
+| `throttled=0.30s` | how long the kernel held the container back at its processor limit, added up over the processors, so it can be longer than the pause. `n/a` when the machine does not say; never 0 for "unknown" |
+| `hubWork=2.10s` | how long all hubs together held threads. One hub queues one work item, which runs up to 64 short messages |
+| `long(>50ms): SubscribeRequest/grain x14 1.30s max 0.21s; …` | messages that held a thread for more than 50 ms: type, `grain` (an Orleans activation) or `other` hub, how many, their time together, the longest. The five largest kinds are named. Work still running at the end is counted, with its time so far |
+| `batch` in that list | a work item above 50 ms after its long messages are taken off |
+| `untimed=3` | hub work items beyond the 512 timed at once; printed only when there were any |
+
+Only message types of the platform's own assemblies are named, every other type is `other`. No address, path
+or user is printed. Read it like this:
+
+- `cpu` near what was available, or `throttled` a good part of the pause: too much work or too little processor.
+- `cpu` low and one kind of long message dominates: look at that handler, it probably waits.
+- `cpu` low and mostly `batch`: many short messages in one work item.
+- `cpu` low and `hubWork` small: the cause is outside the hubs. Not timed are work a handler hands to the
+  pool, network and web work, timers, and hubs that are being disposed (they have threads of their own).
+
+`HubWorkTimes` does the timing. A message below 50 ms costs one timestamp, no allocation and no lock.
+
 The last row is `[READRECHECK]`: what re-deciding the open per-user reads has cost since the process
 started. Subtract two lines to read a period.
 

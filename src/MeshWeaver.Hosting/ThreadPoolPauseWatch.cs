@@ -23,7 +23,8 @@ namespace MeshWeaver.Hosting;
 /// </summary>
 /// <param name="slice">How long the heartbeat thread asks to sleep between two observations.</param>
 /// <param name="takeCensus">Reads what the queue holds.</param>
-internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueCensus> takeCensus)
+/// <param name="use">What the process did meanwhile, printed at the end of the line.</param>
+internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueCensus> takeCensus, PauseUse? use = null)
 {
     /// <summary>The shortest pause reported: the same second above which Orleans logs its own line.</summary>
     public static readonly TimeSpan Threshold = TimeSpan.FromSeconds(1);
@@ -46,6 +47,7 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
         {
             baseline = sample;
             lastObserved = sample.Elapsed;
+            use?.Restart(sample.Elapsed);
             return null;
         }
 
@@ -69,8 +71,9 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
 
         // A process that stops while no probe is queued delays no probe, yet Orleans' timer is late all the same.
         var line = waited >= Threshold || longestStop >= Threshold
-            ? Describe(from, lastWaiting ?? sample, sample, waited, longestStop, census)
+            ? Describe(from, lastWaiting ?? sample, sample, waited, longestStop, use?.Render(sample.Elapsed), census)
             : null;
+        use?.Restart(sample.Elapsed);
         baseline = sample;
         lastWaiting = null;
         longestStop = TimeSpan.Zero;
@@ -84,10 +87,11 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
     /// <param name="to">The counters once it had started.</param>
     /// <param name="waited">How long the probe waited.</param>
     /// <param name="stopped">The heartbeat thread's longest late wake-up in that time.</param>
+    /// <param name="use">The rendered <see cref="PauseUse"/>, or null.</param>
     /// <param name="census">What the queue held, or null when it was not read.</param>
     private static string Describe(
         ProcessLivenessSample from, ProcessLivenessSample during, ProcessLivenessSample to, TimeSpan waited, TimeSpan stopped,
-        ThreadPoolQueueCensus? census)
+        string? use, ThreadPoolQueueCensus? census)
     {
         var pause = waited > stopped ? waited : stopped;
         var gcPause = to.TotalGcPause - from.TotalGcPause;
@@ -100,7 +104,7 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
             .Append(CultureInfo.InvariantCulture, $" gen1=+{to.Gen1 - from.Gen1} gen2=+{to.Gen2 - from.Gen2}")
             .Append(CultureInfo.InvariantCulture, $" poolCompleted=+{completed} poolPending={from.ThreadPoolPending}->{during.ThreadPoolPending}")
             .Append(CultureInfo.InvariantCulture, $" poolThreads={from.ThreadPoolThreads}->{during.ThreadPoolThreads}");
-        return line + census?.Render();
+        return line.Append(use) + census?.Render();
     }
 
     private static string Cause(TimeSpan pause, TimeSpan gcPause, TimeSpan stopped, bool poolWasHeld) =>
