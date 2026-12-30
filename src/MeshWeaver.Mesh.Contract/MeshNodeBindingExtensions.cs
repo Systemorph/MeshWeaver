@@ -382,23 +382,35 @@ public static class MeshNodeBindingExtensions
     public static void Write(
         IMessageHub hub, ILogger logger, string nodePath, bool bindContent, string? subPath,
         JsonPointerReference reference, object? value, Action<Exception>? onError = null)
+        => Save(hub, logger, nodePath, bindContent, subPath, reference, value)
+            // Surface to the caller (the Blazor view pops a modal) instead of swallowing —
+            // a swallowed combobox/selection write is the silent "screen disappears on select".
+            .Subscribe(_ => { }, ex => onError?.Invoke(ex));
+
+    /// <summary>
+    /// The write <see cref="Write"/> performs, for a caller that has to know when the node has taken it: a
+    /// click that follows an edit waits for that edit (MeshWeaver.Plugins#8734). Cold: the write runs on
+    /// subscribe. Emits the saved node; a failure is logged and is the observable's error.
+    /// </summary>
+    /// <param name="hub">The hub the write is issued from.</param>
+    /// <param name="logger">Receives the Warning line of a failed write.</param>
+    /// <param name="nodePath">The node to write.</param>
+    /// <param name="bindContent">Whether the field lives in the node's content or on the node itself.</param>
+    /// <param name="subPath">Where the fields start below that root, or null.</param>
+    /// <param name="reference">The field.</param>
+    /// <param name="value">The new value; null clears the field.</param>
+    /// <returns>The node after the write.</returns>
+    public static IObservable<MeshNode> Save(
+        IMessageHub hub, ILogger logger, string nodePath, bool bindContent, string? subPath,
+        JsonPointerReference reference, object? value)
     {
-        var options = hub.JsonSerializerOptions;
-        var valueNode = value is null ? null : JsonSerializer.SerializeToNode(value, options);
+        var valueNode = value is null ? null : JsonSerializer.SerializeToNode(value, hub.JsonSerializerOptions);
         var pointer = Combine(subPath, reference.Pointer);
 
-        hub.GetMeshNodeStream(nodePath)
+        return hub.GetMeshNodeStream(nodePath)
             .Update(node => WithField(hub, node, bindContent, pointer, valueNode))
-            .Subscribe(
-                _ => { },
-                ex =>
-                {
-                    logger.LogWarning(ex,
-                        "MeshNodeBinding: write failed for {Path} field {Field}", nodePath, pointer);
-                    // Surface to the caller (the Blazor view pops a modal) instead of swallowing —
-                    // a swallowed combobox/selection write is the silent "screen disappears on select".
-                    onError?.Invoke(ex);
-                });
+            .Do(_ => { }, ex => logger.LogWarning(ex,
+                "MeshNodeBinding: write failed for {Path} field {Field}", nodePath, pointer));
     }
 
     /// <summary>

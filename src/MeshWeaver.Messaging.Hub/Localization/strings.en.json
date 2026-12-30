@@ -1229,6 +1229,8 @@
   "ui.mdFillFieldsGeneratePlan": "*Fill in the fields and click **Generate plan**.*",
   "ui.accessDeniedPlain": "Access denied.",
   "ui.fieldWriteRefused": "Not saved: you can read this page, but you may not change it.",
+  "ui.fieldWriteOvertaken": "Not saved: something else was saved here at the same moment. What you entered is still here. Change it once more to save it.",
+  "ui.clickHeldBackUnsaved": "Nothing was done, because your last change could not be saved. Please check it and try again.",
   "ui.accessDeniedAdminsOnly": "Access denied — platform admins only.",
   "ui.autoSaved": "Changes are saved automatically",
   "ui.markdownTitlePlaceholder": "Untitled",
