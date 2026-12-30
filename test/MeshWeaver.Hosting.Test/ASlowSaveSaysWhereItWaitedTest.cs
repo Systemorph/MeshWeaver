@@ -4,6 +4,7 @@ using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Persistence;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
@@ -22,7 +23,6 @@ namespace MeshWeaver.Hosting.Test;
 /// </summary>
 public class ASlowSaveSaysWhereItWaitedTest
 {
-    private static readonly TimeSpan Bound = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan Held = TimeSpan.FromMilliseconds(400);
     private static readonly JsonSerializerOptions Options = new();
 
@@ -44,7 +44,7 @@ public class ASlowSaveSaysWhereItWaitedTest
         var line = await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L)
             .SelectMany(_ => log.Lines)
             .Where(l => l.StartsWith(SubtreeDeletionGuardStorageAdapter.SlowSavePrefix, StringComparison.Ordinal))
-            .Should().Within(Bound).Emit("a save slower than the bound says where it waited");
+            .Should().Within(TestTimeouts.Convergence).Emit("a save slower than the bound says where it waited");
         line.Should().Contain("path=P/Docs/n");
         return Regex.Matches(line, @"(\w+)=(\d+)ms").ToDictionary(m => m.Groups[1].Value, m => long.Parse(m.Groups[2].Value));
     }
@@ -99,7 +99,7 @@ public class ASlowSaveSaysWhereItWaitedTest
             new RecentlyDeletedRegistry(), log);
         var terminated = new AsyncSubject<Unit>();
         using var save = guard.Write(Node("n"), Options).Select(_ => Unit.Default).Subscribe(terminated);
-        await terminated.Should().Within(Bound).Emit("the save completes");
+        await terminated.Should().Within(TestTimeouts.Convergence).Emit("the save completes");
         log.Lines.Should().BeEmpty();
     }
 
