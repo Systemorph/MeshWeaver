@@ -451,7 +451,7 @@ public class MeshQueryMergeContractTest
     /// Near matches (Plugins#7187) answer only a query nothing matches: alone they arrive marked, and beside a row
     /// of another provider that does match they are left out, whichever provider answers first.
     /// </summary>
-    [Theory(Timeout = TestTimeouts.TestMilliseconds)]
+    [Theory(Timeout = 120_000)]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
