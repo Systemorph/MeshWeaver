@@ -156,8 +156,8 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
         // the LayoutAreaHost is cached and reused across requests (e.g., in Orleans grains).
         var accessService = workspace.Hub.ServiceProvider.GetService<AccessService>();
         ViewerAccess = accessService;
-        reopenInterval = (workspace.Hub.ServiceProvider.GetService<AreaReadReopenOptions>()
-                          ?? AreaReadReopenOptions.Default).MinInterval;
+        reopenOptions = workspace.Hub.ServiceProvider.GetService<AreaReadReopenOptions>()
+                        ?? AreaReadReopenOptions.Default;
         // Mesh-lifetime too (registered by AddIoPools on the root) — captured here for the same reason
         // as ViewerAccess: ScheduleRenderSubscribe runs on late render paths, which must never ask a
         // scope that may already be disposed.
@@ -1072,17 +1072,18 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
     ///
     /// <para>Bounded like the viewer-side re-open (<see cref="AreaStreamReopen"/>): only this fault,
     /// and at most one open per <see cref="AreaReadReopenOptions.MinInterval"/>, measured from the
-    /// previous open. It ends with the area, because it is part of the area's own subscription.</para>
+    /// previous open, plus a random part so that the areas of one outage do not all read again in the
+    /// same second. It ends with the area, because it is part of the area's own subscription.</para>
     /// </summary>
     private static bool IsRefusedRead(Exception ex)
         => ExceptionChain.Contains<MeshWeaver.Data.Serialization.SyncStreamOwnerRefusedException>(ex);
 
     // Read while the host is built: the fault path can run on a scope that is already disposed.
-    private readonly TimeSpan reopenInterval;
+    private readonly AreaReadReopenOptions reopenOptions;
 
     private IObservable<long> AfterReopenInterval(DateTimeOffset opened)
     {
-        var wait = opened + reopenInterval - Scheduler.Default.Now;
+        var wait = opened + reopenOptions.NextInterval() - Scheduler.Default.Now;
         return Observable.Timer(wait < TimeSpan.Zero ? TimeSpan.Zero : wait);
     }
 
@@ -1111,7 +1112,7 @@ public record LayoutAreaHost : IDisposable, IReportsRunningDisposal
             return AreaStreamReopen.ReopenOnDeadlineMiss(
                 () => opens++ == 0 ? first : OpenAsViewer(reopen ?? (() => first)),
                 isDeadlineMiss: IsRefusedRead,
-                minInterval: reopenInterval,
+                minInterval: reopenOptions.NextInterval(),
                 onReopen: (ex, _) => FailRendering(ex, area));
         });
 

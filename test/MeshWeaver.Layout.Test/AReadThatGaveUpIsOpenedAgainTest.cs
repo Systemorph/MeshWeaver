@@ -39,7 +39,17 @@ public class AReadThatGaveUpIsOpenedAgainTest : HubTestBase
     private readonly ConcurrentQueue<(string Area, string? Viewer)> opens = new();
 
     public AReadThatGaveUpIsOpenedAgainTest(ITestOutputHelper output) : base(output)
-        => Services.AddSingleton(new AreaReadReopenOptions(Interval));
+        => Services.AddSingleton(new AreaReadReopenOptions(Interval)
+        {
+            Random = () =>
+            {
+                System.Threading.Interlocked.Increment(ref randomParts);
+                return 0.5;
+            }
+        });
+
+    /// <summary>How many waits asked for a random part.</summary>
+    private int randomParts;
 
     /// <summary>The refusal of a healthy reader whose answers do not arrive; its text names no shutdown.</summary>
     private static Exception GaveUp() => new SyncStreamOwnerRefusedException("stream-1", "owner/path",
@@ -99,7 +109,16 @@ public class AReadThatGaveUpIsOpenedAgainTest : HubTestBase
         Output.WriteLine($"opened as: {string.Join(", ", viewers.Select(v => v ?? "(none)"))}");
         viewers.Should().HaveCount(2);
         viewers[1].Should().Be(viewers[0], "a read that is opened again runs as the same viewer");
+        System.Threading.Volatile.Read(ref randomParts).Should().BeGreaterThan(0, "the wait was spread");
     }
+
+    [Theory]
+    [InlineData(0.0, 30)]
+    [InlineData(0.5, 33)]
+    [InlineData(1.0, 36)]
+    public void TheWaitIsSpread_AndNeverShorterThanTheMinimum(double random, int seconds)
+        => (AreaReadReopenOptions.Default with { Random = () => random }).NextInterval()
+            .Should().Be(TimeSpan.FromSeconds(seconds));
 
     [HubFact]
     public async Task AnOrdinaryFault_IsNotOpenedAgain()

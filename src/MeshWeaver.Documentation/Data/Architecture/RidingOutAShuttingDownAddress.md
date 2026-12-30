@@ -637,7 +637,8 @@ viewer-side re-open (`AreaStreamReopen`) had nothing to react to, and the page k
 somebody reloaded it.
 
 Now `LayoutAreaHost` shows the reconnecting frame (`hub-recycling`) and opens the read again, at most
-once per 30 s for each area, for as long as the area is open. The new read runs as the viewer of the area.
+once per 30 s for each area, for as long as the area is open. Up to 20 % is added to each wait at random,
+so that the areas of one outage do not all read again in the same second. The new read runs as the viewer of the area.
 Only `SyncStreamOwnerRefusedException` does this; every other fault ends the render as before. A data feed
 (`SubscribeToDataStream`) that faults is still not opened again. Pinned by
 `AReadThatGaveUpIsOpenedAgainTest`.
