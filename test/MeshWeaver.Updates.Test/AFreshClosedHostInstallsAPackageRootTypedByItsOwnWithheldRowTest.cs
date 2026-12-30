@@ -7,7 +7,9 @@ using MeshWeaver.Fixture;
 using MeshWeaver.Hosting;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
+using MeshWeaver.Messaging;
 using MeshWeaver.PluginCatalog;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -138,5 +140,71 @@ public class AFreshClosedHostInstallsAPackageRootTypedByItsOwnWithheldRowTest(IT
         var stray = onTheRoot ? package : $"{package}/Stray";
         var stored = await Stored(stray).Should().Within(Budget).Emit("the refused node is read", ct);
         Assert.True(stored?.NodeType != foreignType, $"'{stray}' must not be stored as '{foreignType}'");
+    }
+
+    /// <summary>
+    /// The type list a request carries is believed from System only. The same request, sent by a signed-in
+    /// person who may edit the node, changes nothing; sent as System it is accepted, so the sender decides.
+    /// </summary>
+    [Theory(Timeout = 180_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AShippedTypeNamedByThePersonWhoSends_IsRefused_AndBySystemIsAccepted(bool asSystem)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await SeedTopLevel(new MeshNode(package) { Name = package, NodeType = "Space" });
+        var type = new MeshNode("Catalog", package) { NodeType = MeshNode.NodeTypePath };
+        var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+        var request = new CreateOrUpdateNodeRequest(
+            new MeshNode(package) { Name = "Renamed", NodeType = type.Path }) { ShippedNodeTypes = [type] };
+
+        IObservable<CreateOrUpdateNodeResponse> Send() =>
+            Mesh.NodeOperationIssuingHub().Observe<CreateOrUpdateNodeResponse>(request).Take(1).Select(d => d.Message);
+        var sender = (access.Context ?? access.CircuitContext)?.ObjectId;
+        Assert.False(string.IsNullOrEmpty(sender) || sender == WellKnownUsers.System,
+            $"the case needs a signed-in person as its sender, but it runs as '{sender}'");
+        // The person may edit this very node: the refusal below is about the type, not about access.
+        var edited = await Mesh.NodeOperationIssuingHub()
+            .Observe<CreateOrUpdateNodeResponse>(new CreateOrUpdateNodeRequest(
+                new MeshNode(package) { Name = "Edited", NodeType = "Space" }))
+            .Take(1).Should().Within(Budget).Emit("the plain edit answers", ct);
+        Assert.True(edited.Message.Success, edited.Message.Error);
+
+        var answer = await (asSystem ? access.RunAsSystem(Send) : Send())
+            .Should().Within(Budget).Emit("the retype answers", ct);
+
+        var stored = await Stored(package).Should().Within(Budget).Emit("the root is read", ct);
+        if (asSystem)
+        {
+            Assert.True(answer.Success, answer.Error);
+            Assert.Equal(type.Path, stored?.NodeType);
+            return;
+        }
+        Assert.False(answer.Success, "a person cannot vouch for a type");
+        Assert.Contains($"NodeType '{type.Path}' is not registered", answer.Error);
+        Assert.Equal("Space", stored?.NodeType);
+        Assert.Equal("Edited", stored?.Name);
+    }
+}
+
+/// <summary>On a host WITHOUT a closed type set the list has no effect, System or not: the type row is written first there.</summary>
+public class AnOpenHostIgnoresShippedNodeTypesTest(ITestOutputHelper output) : MonolithMeshTestBase(output)
+{
+    [Fact(Timeout = 180_000)]
+    public async Task ATypeNotStored_StaysRefused()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var package = "Pkg" + Guid.NewGuid().ToString("N")[..8];
+        await SeedTopLevel(new MeshNode(package) { Name = package, NodeType = "Space" });
+        var type = new MeshNode("Catalog", package) { NodeType = MeshNode.NodeTypePath };
+
+        var answer = await Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() =>
+                Mesh.NodeOperationIssuingHub().Observe<CreateOrUpdateNodeResponse>(
+                    new CreateOrUpdateNodeRequest(new MeshNode(package) { NodeType = type.Path }) { ShippedNodeTypes = [type] })
+                .Take(1))
+            .Should().Within(TimeSpan.FromSeconds(90)).Emit("the retype answers", ct);
+
+        Assert.False(answer.Message.Success, "an open host stores its type rows, so an absent one is refused");
+        Assert.Contains("is not registered", answer.Message.Error);
     }
 }

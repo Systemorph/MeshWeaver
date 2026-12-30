@@ -99,8 +99,11 @@ container environment variable, next to the module that registers its types.
 
    **A root typed by the package's own type** (`Store` is typed `Store/Catalog`) installs on a fresh
    host too (#9830). It is created as a `Space`, which runs every check a new partition root meets, and
-   is then given its real type, as on an open mesh. That second write is the only one told that the type
-   is the package's own. A type of ANOTHER package, or one nobody declares, stays refused, on the root
+   is then given its real type, as on an open mesh. That second write carries the package's own type
+   row (`CreateOrUpdateNodeRequest.ShippedNodeTypes`), and the type check counts it as existing. The
+   check is not skipped, and it believes the list only from System, only on a closed host, only for a
+   partition root, and only for a type row at exactly the path the root names. From any other sender the
+   list has no effect. A type of ANOTHER package, or one nobody declares, stays refused, on the root
    and on every instance, and the default-install lane holds that package.
 
    Three consequences of a row being absent, each handled where it bites. **Paths:** the removal
