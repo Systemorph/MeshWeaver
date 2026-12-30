@@ -178,6 +178,37 @@ public static class NodeTypeResolution
     }
 
     /// <summary>
+    /// <see cref="Resolve"/>, with the types a package ships itself additionally
+    /// known (#9830): on a closed type set the package's own type row is never stored, so the store
+    /// answers "absent" for a type the package does bring. Only "absent" is reconsidered. A path taken
+    /// by something else stays refused, and a fault stays a fault.
+    /// </summary>
+    /// <param name="hub">The hub that answers the question.</param>
+    /// <param name="node">The node being written.</param>
+    /// <param name="shipped">The type definitions the package ships, or null.</param>
+    /// <param name="writer">Who sent the write; only System is believed.</param>
+    /// <returns>The single verdict.</returns>
+    public static IObservable<NodeTypeVerdict> ResolveWithShippedTypes(
+        IMessageHub hub, MeshNode node, IReadOnlyCollection<MeshNode>? shipped, AccessContext? writer)
+    {
+        var verdict = Resolve(hub, node.NodeType);
+        if (shipped is null || shipped.Count == 0
+            || !BroadGrantGuard.IsSystem(writer)
+            || !hub.ServiceProvider.IsClosedTypeSet()
+            || !string.IsNullOrEmpty(node.Namespace)
+            || node.NodeType?.StartsWith(node.Path + "/", StringComparison.Ordinal) != true)
+            return verdict;
+        var own = shipped.FirstOrDefault(type =>
+            string.Equals(type.Path, node.NodeType, StringComparison.Ordinal)
+            && string.Equals(type.NodeType, MeshNode.NodeTypePath, StringComparison.OrdinalIgnoreCase));
+        if (own is null)
+            return verdict;
+        var probe = hub.ServiceProvider.GetService<INodeTypeDeclarationProbe>();
+        return verdict.Select(stored =>
+            stored is { Resolves: false, Occupant: null } ? Judge(own, probe) : stored);
+    }
+
+    /// <summary>
     /// The one-sided application of the probe: a conviction refuses and carries the occupant;
     /// everything else — including no probe registered — resolves.
     /// </summary>

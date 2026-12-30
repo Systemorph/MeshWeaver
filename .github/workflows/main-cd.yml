@@ -3557,15 +3557,11 @@ jobs:
     needs: [gate, portal-image, portal-image-mirror, migration-image, plugin-test-image, core-tests-image, core-tests-image-mirror]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Job-level permissions REPLACE the workflow-level map, so the three it inherited are restated, and
-    # `actions: read` is added for ONE read: phase B's never-backwards check lists the OTHER lines'
-    # CD runs, so another line's newer set never holds this line's label back.
+    timeout-minutes: 25   # one pass took 5.5 to 8 min; a put-back in phase B writes every floating tag again (#10494)
     permissions:
       contents: read
       id-token: write
       packages: write
-      actions: read
     env:
       STAGING: ${{ needs.gate.outputs.staging_tag }}
       SHA: ${{ needs.gate.outputs.short_sha }}
@@ -3667,80 +3663,143 @@ jobs:
           LINE: ${{ needs.gate.outputs.line }}
           LABEL: ${{ needs.gate.outputs.label }}
           MOVES_LATEST: ${{ needs.gate.outputs.moves_latest }}
+          TARGET: ${{ needs.gate.outputs.sha }}
+          MAJOR: ${{ needs.gate.outputs.major }}
         run: |
           set -euo pipefail
           [ -n "$LINE" ] && [ -n "$LABEL" ] || { echo "::error::gate produced no line/label — refusing to guess which line's pointers to move"; exit 1; }
           case "$MOVES_LATEST" in true|false) ;; *) echo "::error::gate's moves_latest is '$MOVES_LATEST', not true/false — refusing to guess whether this line moves latest"; exit 1 ;; esac
-          # 🚨 NEVER BACKWARDS (MeshWeaver.Manufacturing#84) — the same rule phase D re-checks at its
-          # write. Two runs can promote the SAME core + Plugins pair: the reconcile lane and a
-          # `rebuild` dispatch overlap by design (see `concurrency:`). On 2026-10-05 run 9984 promoted
-          # three minutes AFTER run 9985 and moved `main`/`latest` from 9985's images back to its own.
-          # Phase A already wrote every NEWER promoted set's tester version tag, so the highest
-          # `mw-plugin-test:<line>-ci.<n>` is the newest promoted set; when it is newer than this
-          # run, the moving pointers stay where that set put them (ACR, cr and GHCR alike).
-          # FAIL-CLOSED on both reads: a tag list that cannot be read, or a version without a run
-          # ordinal, is RED — never "no newer set", which would move the pointers on no evidence.
-          # Both notations share ONE lineage (policy `platform-semver-versioning`): the run number is
-          # read by `platform-version.py`, never a `ci.` regex that cannot see `3.<minor>.<run>`.
-          #
-          # 🚨 "Newer" means newer ON THIS LINE. Every line's sets are numbered by this one workflow's
-          # run counter, so another line's newer set would otherwise hold this line's label back for
-          # good. The run numbers of the OTHER lines' CD runs are read from the API and left out —
-          # fail-closed too. With no other line's run among them (today, for `main`) the rule is the
-          # one above, unchanged.
-          n_self=$(python3 .github/scripts/platform-version.py ordinal "$V_PLUGIN") \
-            || { echo "::error::V_PLUGIN '$V_PLUGIN' carries no run ordinal (neither <line>-ci.<n> nor <major>.<minor>.<n>) — cannot decide whether a newer set already holds $LABEL/latest"; exit 1; }
-          tags=$(python3 .github/scripts/az_read.py acr repository show-tags -n meshweaver --repository mw-plugin-test --orderby time_desc --top 200 -o tsv) \
-            || { echo "::error::could not list mw-plugin-test tags — cannot decide whether a newer set already holds $LABEL/latest; refusing to move them blind"; exit 1; }
-          foreign="${RUNNER_TEMP:-/tmp}/foreign-line-runs.txt"
-          : > "$foreign"
-          while IFS= read -r other; do
-            [ -n "$other" ] || continue
-            [ "$other" != "$LINE" ] || continue
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main-cd.yml/runs?branch=$other&per_page=100" \
-              --jq '.workflow_runs[].run_number' >> "$foreign" \
-              || { echo "::error::could not list the CD runs of line '$other' — cannot tell its sets from this line's; refusing to move $LABEL/latest blind"; exit 1; }
-          done < <(python3 .github/scripts/cd-line.py lines)
-          # Phase A just wrote this run's own version tag, so an EMPTY reading is itself a broken read.
-          n_max=$(printf '%s\n' "$tags" | python3 .github/scripts/cd-line.py line-max-ordinal "$foreign")
-          [ -n "$n_max" ] || { echo "::error::mw-plugin-test lists no set tag of line $LINE, not even this run's $V_PLUGIN written by phase A — the listing is not trustworthy"; exit 1; }
-          if [ "$n_max" -gt "$n_self" ]; then
-            echo "::notice title=Moving pointers left in place::a newer set of line $LINE (ci.$n_max) was promoted while this run (ci.$n_self) built — $LABEL/latest stay on it; this set keeps its own version and identity tags"
-            echo "- moving pointers NOT moved: ci.$n_max is newer than this run's ci.$n_self on line $LINE (never backwards)" >> "$GITHUB_STEP_SUMMARY"
-            # This set's OWN GHCR version tag is not a pointer: the satellite-compat legs pull it.
-            NS=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
-            docker buildx imagetools create --tag "ghcr.io/$NS/mw-plugin-test:$V_PLUGIN" "${{ env.ACR }}/mw-plugin-test:$STAGING"
-            exit 0
-          fi
-          for repo in memex-migration memex-portal-ai mw-core-tests; do
-            echo "→ $repo: $LABEL"
-            docker buildx imagetools create --tag "${{ env.ACR }}/$repo:$LABEL" "${{ env.ACR }}/$repo:$STAGING"
-            .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/$repo:$STAGING" "${{ env.REGISTRY }}/$repo:$LABEL"
-          done
+          NS=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          # 🚨 FORWARD ONLY, BY COMMIT ORDER, AND LOOKED AT AGAIN AFTER THE WRITE (MeshWeaver.Manufacturing#84,
+          # MeshWeaver#10494). Two CD lanes overlap by design (see `concurrency:`), and a registry write
+          # cannot be made conditional: another run can promote between this run's look and its write. On
+          # 2026-10-05 run 9984 moved `main`/`latest` back from run 9985's images. So every run that wrote a
+          # floating tag looks once more, and whoever writes LAST sees every set there is: phase A writes a
+          # set's version tag before its phase B moves anything. If that look finds a newer set, the older
+          # build got in, and this run puts the newer one back — but only when every image of that set is
+          # verified by digest in every registry the tags live in. If one is missing, the newer run is not
+          # that far yet: this run writes nothing more and says so, and the newer run moves the tags itself
+          # (its own look after the write finds what this run left).
+          # A newer run that dies later leaves tags on a set without its commit tags. Its red `promote` files
+          # the CD alert (`alert-on-failure`), and `delivered_by` reads that set as INCOMPLETE, so the next push
+          # or hourly reconcile publishes a new set, whose phase B moves the tags on.
+          # 🚨 NO LOCK: a concurrency group keeps ONE pending job and cancels the one that was waiting — here
+          # a complete, tested set that would never be published.
+          # `cd-superseded.py --holder` names the set the floating tags belong to: the one whose commit
+          # contains the others'. Another line's sets have another major. FAIL-CLOSED: a listing or a
+          # comparison that cannot be read is RED, never "no newer set".
+          look() { # → holder_version, holder_staging
+            local out
+            out=$(python3 .github/scripts/cd-superseded.py --holder --repository mw-plugin-test --major "$MAJOR" --target "$TARGET" --version "$V_PLUGIN" --staging "$STAGING") \
+              || { printf '%s\n' "$out"; return 1; }
+            printf '%s\n' "$out"
+            holder_version=$(sed -n 's/^holder_version=//p' <<< "$out")
+            holder_staging=$(sed -n 's/^holder_staging=//p' <<< "$out")
+            [ -n "$holder_version" ] || { echo "::error::cd-superseded.py named no holder — refusing to move $LABEL blind"; return 1; }
+          }
+          tester=("$LABEL")
           # `latest` is what MeshWeaver.Plugins pins as MW_TEST_IMAGE — moved by the ONE line that
           # moves it (delivery-lines.json `movesLatest`), beside that line's label.
-          acr=(--tag "${{ env.ACR }}/mw-plugin-test:$LABEL"); cr=("${{ env.REGISTRY }}/mw-plugin-test:$LABEL")
           if [ "$MOVES_LATEST" = "true" ]; then
-            acr+=(--tag "${{ env.ACR }}/mw-plugin-test:latest"); cr+=("${{ env.REGISTRY }}/mw-plugin-test:latest")
+            tester+=(latest)
           else
             echo "- \`latest\` NOT moved: line $LINE does not move it (.github/delivery-lines.json)" >> "$GITHUB_STEP_SUMMARY"
           fi
-          docker buildx imagetools create "${acr[@]}" "${{ env.ACR }}/mw-plugin-test:$STAGING"
-          .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/mw-plugin-test:$STAGING" "${cr[@]}"
-          # MIRROR the ACR index to GHCR — never a second `dotnet publish`. Two independent builds
-          # of one commit are two independent compilations, so the bits the plugins repo gates on
-          # from GHCR would not provably be the bits validated in ACR (and it measured 411 s on top
-          # of the ACR leg's 637 s, run 31269491065). imagetools copies the index by digest.
-          #
-          # 🚨 In phase B ON PURPOSE, so a GHCR outage BLOCKS the release rather than silently
-          # leaving the plugins repo's `latest` stale. It is a real coupling and it is the lesser
-          # evil: check-image-set.sh only sees ACR, so a GHCR miss after arming would never be
-          # reconciled and nothing would ever notice. Here it fails CD, alerts, and the hourly
-          # reconciler re-drives HEAD until it lands or the budget escalates.
-          NS=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
-          ghcr=(--tag "ghcr.io/$NS/mw-plugin-test:$V_PLUGIN" --tag "ghcr.io/$NS/mw-plugin-test:$SHA" --tag "ghcr.io/$NS/mw-plugin-test:$LABEL")
-          [ "$MOVES_LATEST" != "true" ] || ghcr+=(--tag "ghcr.io/$NS/mw-plugin-test:latest")
-          docker buildx imagetools create "${ghcr[@]}" "${{ env.ACR }}/mw-plugin-test:$STAGING"
+          floating() { # <repo> — every floating tag this phase moves on it, one per line
+            local t
+            if [ "$1" != mw-plugin-test ]; then
+              # On its own line: the guard against a portal `latest` skips every line naming the tester.
+              printf '%s\n' "${{ env.ACR }}/$1:$LABEL" "${{ env.REGISTRY }}/$1:$LABEL"
+              return
+            fi
+            for t in "${tester[@]}"; do printf '%s\n' "${{ env.ACR }}/$1:$t" "${{ env.REGISTRY }}/$1:$t" "ghcr.io/$NS/$1:$t"; done
+          }
+          write_floating() { # <staging tag of the set> — moves every floating tag onto that set's images
+            local repo ref rc acr cr
+            for repo in memex-migration memex-portal-ai mw-core-tests mw-plugin-test; do
+              # Right before each repository: once a newer set is there, nothing older is written any more.
+              look || return 1
+              [ "$holder_staging" = "$1" ] || { echo "stopping before $repo: $holder_version is newer"; return 0; }
+              acr=(); cr=()
+              while IFS= read -r ref; do
+                case "$ref" in "${{ env.REGISTRY }}/"*) cr+=("$ref") ;; *) acr+=(--tag "$ref") ;; esac
+              done < <(floating "$repo")
+              echo "→ $repo: floating tags to $1"
+              # MIRROR the ACR index to GHCR — never a second `dotnet publish`. Two independent builds
+              # of one commit are two independent compilations, so the bits the plugins repo gates on
+              # from GHCR would not provably be the bits validated in ACR (and it measured 411 s on top
+              # of the ACR leg's 637 s, run 31269491065). imagetools copies the index by digest.
+              #
+              # 🚨 In phase B ON PURPOSE, so a GHCR outage BLOCKS the release rather than silently
+              # leaving the plugins repo's `latest` stale. It is a real coupling and it is the lesser
+              # evil: check-image-set.sh only sees ACR, so a GHCR miss after arming would never be
+              # reconciled and nothing would ever notice. Here it fails CD, alerts, and the hourly
+              # reconciler re-drives HEAD until it lands or the budget escalates.
+              written="$1"
+              docker buildx imagetools create "${acr[@]}" "${{ env.ACR }}/$repo:$1" || return 1
+              # Exit 3: the copy landed and another run has moved the tag since. `settled` judges that.
+              rc=0
+              MW_MIRROR_FLOATING=true .github/scripts/mirror-image-to-registry.sh "${{ env.ACR }}/$repo:$1" "${cr[@]}" || rc=$?
+              [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || return 1
+            done
+          }
+          digest() { # <ref> — a transient read is asked again; what stays unreadable equals nothing
+            local got n
+            for n in 1 2 3; do
+              got=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' | tr -d '"') || got=""
+              case "$got" in sha256:*) printf '%s' "$got"; return 0 ;; esac
+              [ "$n" -eq 3 ] || sleep 5
+            done
+            return 1
+          }
+          settled() { # <staging tag> — every floating tag, on every registry, names that set's image
+            local repo ref want got
+            for repo in memex-migration memex-portal-ai mw-core-tests mw-plugin-test; do
+              want=$(digest "${{ env.ACR }}/$repo:$1") || { echo "$repo:$1 cannot be read"; return 1; }
+              while IFS= read -r ref; do
+                got=$(digest "$ref") || got="<unreadable>"
+                [ "$got" = "$want" ] || { echo "$ref names $got, not $want ($1)"; return 1; }
+              done < <(floating "$repo")
+            done
+          }
+          present() { # <staging tag> — every image of that set is in every registry its floating tags live in
+            local repo ref want at
+            [ -n "$1" ] || { echo "the tag its images carry cannot be named"; return 1; }
+            for repo in memex-migration memex-portal-ai mw-core-tests mw-plugin-test; do
+              want=$(digest "${{ env.ACR }}/$repo:$1") || { echo "$repo:$1 cannot be read"; return 1; }
+              while IFS= read -r ref; do
+                at="${ref%:*}@$want"
+                [ "$(digest "$at")" = "$want" ] || { echo "$at is not there, or cannot be read"; return 1; }
+              done < <(floating "$repo")
+            done
+          }
+          written=""; done=false
+          for round in 1 2 3 4; do
+            look || exit 1
+            if [ -z "$written" ] && [ "$holder_version" != "$V_PLUGIN" ]; then
+              echo "::notice title=Moving pointers left in place::$holder_version, a newer set of line $LINE, was promoted while this run ($V_PLUGIN) built — $LABEL/latest stay on it; this set keeps its own version and identity tags"
+              echo "- moving pointers NOT moved: $holder_version is newer than this run's $V_PLUGIN on line $LINE (never backwards)" >> "$GITHUB_STEP_SUMMARY"
+              # This set's OWN GHCR version tag is not a pointer: the satellite-compat legs pull it.
+              docker buildx imagetools create --tag "ghcr.io/$NS/mw-plugin-test:$V_PLUGIN" "${{ env.ACR }}/mw-plugin-test:$STAGING"
+              exit 0
+            fi
+            if [ "$written" = "$holder_staging" ] && settled "$written"; then done=true; break; fi
+            if [ -n "$written" ] && [ "$written" != "$holder_staging" ]; then
+              if ! present "$holder_staging"; then
+                echo "::warning title=Floating tags left to the newer run::$holder_version was promoted while this run ($V_PLUGIN) moved $LABEL, but not all of its images are verified in every registry yet — this run writes no further floating tag; the run of $holder_version moves them itself"
+                echo "- floating tags left alone: \`$holder_version\` is newer than this run's \`$V_PLUGIN\`, but not all of its images are verified in every registry yet; its own run moves the tags" >> "$GITHUB_STEP_SUMMARY"
+                done=true; break
+              fi
+              echo "::warning title=An older build got in — putting the newer one back::$holder_version was promoted while this run ($V_PLUGIN) moved $LABEL; the floating tags go back to $holder_version"
+              echo "- floating tags put back on \`$holder_version\`: it was promoted while this run (\`$V_PLUGIN\`) moved them" >> "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$written" ]; then
+              echo "::notice title=A floating tag was moved meanwhile::another run moved a floating tag after this run wrote it, and $holder_version is still the newest set — writing it again"
+            fi
+            write_floating "$holder_staging" || { echo "::error::the floating tags of line $LINE could not be moved to $holder_version"; exit 1; }
+          done
+          [ "$done" = true ] || { echo "::error::the floating tags of line $LINE do not settle on the newest set $holder_version — they were written $round times and still name something else"; exit 1; }
+          # This set's OWN tags on GHCR; never moved by another set.
+          docker buildx imagetools create --tag "ghcr.io/$NS/mw-plugin-test:$V_PLUGIN" --tag "ghcr.io/$NS/mw-plugin-test:$SHA" "${{ env.ACR }}/mw-plugin-test:$STAGING"
       # 🚨 THE FLEET IS NOT ARMED HERE ANY MORE (policy `one-promotion-gate`).
       # Phases A and B above promote the set for CI — every consumer that compiles, tests or bakes
       # against a platform reads it from there on. Phases C and D (the portal's version tag, which

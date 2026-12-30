@@ -1311,6 +1311,10 @@ path and a failure on the other, on the instance too. Both paths now raise
 Without the typed exception, that real gate run fails with
 `[install] InvalidOperationException: … NodeType(s) not registered: Widget/Thing`.
 
+Since #9830 `Store` is no longer in that list: a root typed by its own package's withheld type installs
+on a fresh closed host ([Closed Type Set](../ClosedTypeSet) → "Package installs"). Packages that use
+another package's in-mesh type are still held.
+
 The gate installs every package FRESH. The live control instance UPDATES packages it already
 holds (its `Store` and `Feedback` records were rewritten on 2026-12-20 with their type rows
 withheld), so it can serve content that a fresh closed host would hold. The gate reports what a

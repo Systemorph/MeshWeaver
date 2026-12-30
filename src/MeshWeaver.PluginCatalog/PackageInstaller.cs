@@ -3600,7 +3600,8 @@ public static class PackageInstaller
     // own authoritative read. The node-repo install path calls this directly with one BULK-read
     // snapshot (ReadCurrent) instead of paying a per-node read round-trip (#815).
     private static IObservable<bool> DecideAndWrite(
-        IMessageHub hub, MeshNode? current, MeshNode node, JsonSerializerOptions options)
+        IMessageHub hub, MeshNode? current, MeshNode node, JsonSerializerOptions options,
+        ImmutableList<MeshNode>? shippedNodeTypes = null)
     {
         // A CLAIMED node — the user set a non-Include SyncBehavior on it, typically after
         // modifying it — is theirs, not the repo's. Skip it, exactly as the static-repo
@@ -3624,7 +3625,7 @@ public static class PackageInstaller
             Console.WriteLine($"  cur({current.Content?.GetType().Name}): …{cur[lo..Math.Min(cur.Length, at + 160)]}");
             Console.WriteLine($"  inc({node.Content?.GetType().Name}): …{inc[lo..Math.Min(inc.Length, at + 160)]}");
         }
-        return Upsert(hub, node).Select(_ => true);
+        return Upsert(hub, node, shippedNodeTypes).Select(_ => true);
     }
 
     /// <summary>
@@ -3969,6 +3970,14 @@ public static class PackageInstaller
         var rootTypeInPackage = root is not null && !string.IsNullOrEmpty(root.NodeType)
             && nodes.Any(n => ImportWriteOrder.IsNodeTypeDefinition(n)
                 && string.Equals(n.Path, root.NodeType, StringComparison.Ordinal));
+        // On a closed type set that row is WITHHELD, so `nodes` does not hold it and the store never will
+        // (#9830). The root is still typed by the package's own type: it takes the same two writes, and
+        // its retype hands the type check the row itself, read from this package's files.
+        ImmutableList<MeshNode> rootsWithheldType = root is null || rootTypeIsStatic
+            ? []
+            : allParsed.Where(n => split.WithheldPaths.Contains(n.Path)
+                && string.Equals(n.Path, root.NodeType, StringComparison.Ordinal)).ToImmutableList();
+        rootTypeInPackage |= !rootsWithheldType.IsEmpty;
         var placeholderRoot = root is not null && !rootTypeIsStatic && rootTypeInPackage
             ? root with { NodeType = "Space", Content = null }
             : null;
@@ -3993,6 +4002,10 @@ public static class PackageInstaller
         var accessService = hub.ServiceProvider.GetService<AccessService>();
         var changeFeed = hub.ServiceProvider.GetService<IMeshChangeFeed>();
 
+        // Only the root's own write names the types this package ships and this host withholds.
+        ImmutableList<MeshNode>? ShippedFor(MeshNode n) =>
+            ReferenceEquals(n, root) && !rootsWithheldType.IsEmpty ? rootsWithheldType : null;
+
         // The per-node REQUEST path — decisions run against the bulk-read snapshot (one shared
         // read instead of N sequential probes), the write itself is the full validating
         // CreateOrUpdateNodeRequest, retry-on-error parity with UpsertIfChanged.
@@ -4000,8 +4013,8 @@ public static class PackageInstaller
             IReadOnlyList<MeshNode> batch, IReadOnlyDictionary<string, MeshNode> current) =>
             batch.Count == 0
                 ? Observable.Return((IList<(string, bool)>)new List<(string, bool)>())
-                : batch.Select(n => DecideAndWrite(hub, current.GetValueOrDefault(n.Path), n, options)
-                        .Catch<bool, Exception>(_ => Upsert(hub, n).Select(_ => true))
+                : batch.Select(n => DecideAndWrite(hub, current.GetValueOrDefault(n.Path), n, options, ShippedFor(n))
+                        .Catch<bool, Exception>(_ => Upsert(hub, n, ShippedFor(n)).Select(_ => true))
                         .Select(wrote => (n.Path, wrote)))
                     .ToObservable().Concat().ToList(); // sequential to respect the ordering
 
@@ -5510,12 +5523,15 @@ public static class PackageInstaller
     // Off-router issuing (NodeOperationIssuingHub): the boot default-install seed calls this with
     // the DI root mesh hub, and a target-less CreateOrUpdateNodeRequest posted there EXECUTES the
     // whole bulk upsert on the router's action block (ROUTER_TRAFFIC). No-op for any other caller.
-    private static IObservable<int> Upsert(IMessageHub hub, MeshNode node) =>
+    // shippedNodeTypes: the package's own type rows this closed host withholds, for the ROOT's write only (#9830).
+    private static IObservable<int> Upsert(
+        IMessageHub hub, MeshNode node, ImmutableList<MeshNode>? shippedNodeTypes = null) =>
         Observable.Using(
                 () => hub.ServiceProvider.GetService<AccessService>()?.ImpersonateAsSystem()
                       ?? System.Reactive.Disposables.Disposable.Empty,
                 _ => hub.NodeOperationIssuingHub()
-                    .Observe<CreateOrUpdateNodeResponse>(new CreateOrUpdateNodeRequest(node)))
+                    .Observe<CreateOrUpdateNodeResponse>(
+                        new CreateOrUpdateNodeRequest(node) { ShippedNodeTypes = shippedNodeTypes }))
             .FirstAsync().Select(d => d.Message)
             .SelectMany(resp => resp.Success
                 ? Observable.Return(1)
