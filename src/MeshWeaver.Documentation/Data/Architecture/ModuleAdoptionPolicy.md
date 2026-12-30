@@ -163,6 +163,13 @@ running version, the version that keeps running, and what unblocks it.
   past the once-a-day limit, until the roll ended. The ticket and the log name the platform of the
   process that wrote them. A note in the old wording counts as the same hold and takes the new wording
   with its next ticket. Pinned by `TwoPlatformsAgreeOnTheFloorHoldTest`.
+- 🚨 **The process on the newer platform decides** (MeshWeaver#10317). Once the roll reaches the floor, the
+  newer process ends the floor hold and either installs, reminds, or holds for the sync source or a dependency. The older
+  process still finds the floor unmet; it used to write its hold back over that decision and send a second
+  ticket. The newer process now states `floorMet` ("{version} needs platform ≥ {floor}") and `floorMetAt` on
+  the record in the same write that ends the hold, and a process for which that very floor is unmet records
+  nothing and sends nothing. The statement counts for 24 hours, so an instance that went back to the older
+  platform states its hold again in the end, and another version or a raised floor is held at once.
 - **No route is a finding.** On an instance with no control inbox, or no dispatch registered, the
   record says `heldUpdateDispatch: "NOT dispatched: …"`, naming what is missing, and the log says
   it at Warning. Nothing crashes.

@@ -339,6 +339,12 @@ public static class PackageDependencyFloorGate
             candidate.Id, sentence, installed);
         var recordPath = $"{PackageInstaller.InstalledPartition}/{candidate.Id}";
         var now = DateTimeOffset.UtcNow;
+        // This hold may replace a platform-floor hold that is met here. Said in the same write, so a process
+        // that still runs an older platform leaves it alone (MeshWeaver#10317).
+        PackageManifest WithTheFloorJudged(PackageManifest held) =>
+            PackagePlatformFloorGate.Evaluate(hub, candidate).IsHeld
+                ? held
+                : PackagePlatformFloorGate.WithFloorMet(held, candidate, now);
         // RunAsSystem, never Observable.Using (#1790): the install-records partition is System-owned.
         return hub.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
@@ -352,7 +358,7 @@ public static class PackageDependencyFloorGate
                     // else (a newer candidate landed): this hold describes an update from the
                     // version it was decided on, and is stamped only while the record is still there.
                     ? current
-                    : current with
+                    : WithTheFloorJudged(current with
                     {
                         HeldUpdate = sentence,
                         // A hold for ANOTHER reason that this one replaces had its own ticket; this one has none.
@@ -360,7 +366,7 @@ public static class PackageDependencyFloorGate
                         HeldUpdateDispatchedAt = null,
                         HeldSince = IsDependencyHold(current.HeldUpdate) ? current.HeldSince ?? now : now,
                         HeldFrom = heldFrom,
-                    }))
+                    })))
             .Take(1)
             .Select(_ => Unit.Default)
             .DefaultIfEmpty(Unit.Default)
