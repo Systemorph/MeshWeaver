@@ -341,6 +341,26 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
         Assert.NotNull(after.Record.OlderListingSkipped);
     }
 
+    /// <summary>
+    /// A record whose source is gone may go back, and "gone" is only known once every watched repository has been
+    /// read: before that, a pass must not take a catalog's repository for one nobody watches any more.
+    /// </summary>
+    [Fact(Timeout = 180_000)]
+    public async Task UntilTheWatchedRepositoriesAreRead_NoSourceCountsAsGone()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string gone = "https://github.com/acme/gone";
+        using var starting = new PluginUpdateWatcher(Mesh);
+        Assert.True(starting.MayWatch(gone));
+
+        starting.Start();
+
+        await Observable.Interval(TimeSpan.FromMilliseconds(20)).StartWith(0L)
+            .Where(_ => !starting.MayWatch(gone))
+            .Take(1).Timeout(TestTimeouts.Convergence).Await(ct);
+        Assert.True(starting.MayWatch(Origin));
+    }
+
     /// <summary>A listing without a released version names only its series, which is no older release.</summary>
     [Fact]
     public void ASeriesWithoutARelease_IsNotOlderThanTheInstalledRelease()
@@ -350,5 +370,9 @@ public class AnUnattendedUpdateNeverGoesBackTest(ITestOutputHelper output)
         Assert.True(PackageHoldAuthority.StepsBack(installed, new PackageManifest { Id = Package, Version = "4.0.0" }));
         Assert.True(PackageHoldAuthority.StepsBack(installed, new PackageManifest { Id = Package, Version = "4.1.0", ReleasedVersion = Older }));
         Assert.False(PackageHoldAuthority.StepsBack(installed, new PackageManifest { Id = Package, Version = "4.1.0", ReleasedVersion = Newest }));
+        // A series is the lowest version in it, so a release below the series of a record without one is older.
+        var seriesOnly = new PackageManifest { Id = Package, Version = "5.0.0" };
+        Assert.True(PackageHoldAuthority.StepsBack(seriesOnly, new PackageManifest { Id = Package, Version = "4.19.0", ReleasedVersion = "4.19.9" }));
+        Assert.False(PackageHoldAuthority.StepsBack(seriesOnly, new PackageManifest { Id = Package, Version = "5.0.0", ReleasedVersion = "5.0.3" }));
     }
 }
