@@ -507,6 +507,10 @@ public sealed class PluginUpdateWatcher : Microsoft.Extensions.Hosting.IHostedSe
             ? new InstallOriginBinding(origin, id => Census(origin, id))
             : null;
 
+    /// <summary>Whether this installation still watches <paramref name="origin"/>.</summary>
+    /// <param name="origin">An <see cref="InstallOrigin"/>.</param>
+    internal bool Watches(string origin) => watchedOrigins.ContainsKey(origin);
+
     /// <summary>Which watched repositories other than <paramref name="self"/> list
     /// <paramref name="packageId"/>, read through each watched source at its own ref (the
     /// listing cache makes a repeat free). A repository that cannot be listed is reported UNREAD,

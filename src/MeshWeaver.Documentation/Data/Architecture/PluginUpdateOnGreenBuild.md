@@ -457,6 +457,31 @@ The file-level diff is available with **no extra fetch**: the installed side is 
 the install record (`InstalledFiles`, written by `WriteInstalledRecord`), and the candidate side
 rides in on the catalog entry (`ManifestFiles`, kept when the source parses `manifest.lock`).
 
+### 🚨 A different hash does not say which way it differs — an unattended update never goes back (#10317)
+
+A starting process installs a package at its source's configured ref, which can be ahead of the last
+**recorded** green build. Moments later the watcher replays that record, reads an earlier commit, and
+finds different content. It used to install it: the package went one release back, and the safety net,
+which re-reads the same record, could not bring it forward again. Only the next green build, or a
+registry pass listing the newer release, did.
+
+`PackageUpdateReconciler` now takes a listing only when its version is not **older** than the installed
+one. This is the content half of the module lane's `SkipOlder`
+([Module Adoption Policy](/Doc/Architecture/ModuleAdoptionPolicy)). The record is read once more right
+before the install, so an update that was overtaken while it was being decided does not land either.
+
+| Case | What happens |
+|---|---|
+| The listed release is older than the installed one | Left alone. `OlderListingSkipped` on the install record says why, once per install; no reminder is raised for it |
+| The listed release is newer | Taken by the package's policy, as before |
+| Equal releases with different content, or a version that cannot be ordered | The content hash decides, as before |
+| A person installs an older release, or the source is configured to an older ref and the boot install reads it | Taken: both go through the install itself, not through this pass |
+| The record was installed from a repository this installation no longer watches | The remaining source's listing is taken, older or not: an operator moved the package |
+
+A release that does not load is therefore not replaced by an older one on its own. Roll forward, or
+install the older release by hand; a package set to update automatically takes the next newer listing
+again.
+
 ### 🚨 A manifest-less package advertises its SNAPSHOT REF — so the ref must be content-derived (#3880)
 
 The comparison above needs a `moduleVersion`, and a package that ships no `manifest.lock` has none.

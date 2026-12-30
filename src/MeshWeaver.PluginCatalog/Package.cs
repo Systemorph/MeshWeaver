@@ -786,6 +786,14 @@ public record PackageManifest
     public string? HeldFrom { get; init; }
 
     /// <summary>
+    /// Why an unattended update pass left this install alone although the listing it read differs: the listing
+    /// is an OLDER version than the installed one (MeshWeaver#10317). Stated once per install and cleared by
+    /// the next one; null when no pass has met an older listing since.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OlderListingSkipped { get; init; }
+
+    /// <summary>
     /// The module manifest's per-file hash map as it stands AT THE CATALOG'S REF
     /// (<see cref="ModuleManifest.Files"/>) — the candidate side of the diff, where
     /// <see cref="InstalledFiles"/> is the installed side. Set by the source while listing; never
