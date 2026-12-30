@@ -868,6 +868,40 @@ then, and no dump was taken. The next expiry's line says how much of the queue w
 how much for the cap, and how deep the ThreadPool's queue was. A cap change, or a widened bound, is
 unjustified until a line puts the queue *"behind the exhausted cap"*.
 
+## The settle waits for the commit, not for the create's reply (#10475)
+
+### What was measured
+
+Two expiries whose census read *"no I/O pool had work queued"* were read from the store. Each release
+carried a creation stamp less than half a second after its id was minted. The re-cut, issued when the
+ten seconds were over, found the release at the same id within about ten milliseconds. So the row was
+already committed, and only the ANSWER was outstanding.
+
+A create answers after its post-creation steps, through the node-operation hub
+([Webhook Inbox](../WebhookInbox) → *The answer is the commit*). The settle needs only the fact that the
+release exists.
+
+### The change
+
+- `TryCreateReleaseNode` issues the create through `CreateNodeAnsweredOnCommit`. The commit answers, or
+  the reply if it is first. A refusal before the commit arrives as before. This is allowed because a
+  Release's create contract ends at the row.
+- The bound is unchanged. When it expires now, no commit was announced, so the delay is before or in
+  the write.
+- An expired first wait is logged as a **Warning** that says what happens next. If the re-cut does not
+  settle it, the existing **Error** *"could not be re-cut"* follows and the type is stamped. A refused
+  or faulted first create stays an Error even when the re-cut repairs it.
+
+The control is `AReleaseCreateIsAnsweredByItsCommitTest`: a post-creation step holds the reply, and the
+outcome must be *landed* while it still holds.
+
+### Not established
+
+- **Which step held the answer** in the two readings: a post-creation step, or another subscriber of
+  the commit announcement that ran first.
+- **The expiries where the re-cut expired as well.** There the release was not found at the first
+  expiry, so its write was still outstanding. This change does not make that write faster.
+
 ## What this does not claim
 
 - **It does not establish WHY the re-cut's create does not land.** That is the point: the reason was
