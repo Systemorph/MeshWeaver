@@ -201,6 +201,8 @@ public static class PluginCatalogConfigurationExtensions
                 .AddSingleton<InstanceErrorReporter>()
                 .AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(
                     sp => sp.GetRequiredService<InstanceErrorReporter>())
+                // What the update reconcile has already searched for leftover types in this process (#10356).
+                .AddSingleton<LeftoverTypeSearches>()
                 // Re-runs the install hooks for ALREADY-installed packages once at startup. Packages
                 // installed before hooks existed never registered their agent/skill sources, so on a
                 // live instance every user's picker is missing them — and nothing else would fix it
