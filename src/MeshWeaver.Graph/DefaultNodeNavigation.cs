@@ -73,8 +73,14 @@ public static class DefaultNodeNavigation
     /// </summary>
     /// <param name="host">The layout-area host rendering the page; its hub address IS the node path.</param>
     public static IObservable<NodeNavigation?> Observe(LayoutAreaHost host)
+        => Observe(host, host.Hub.Address.ToString());
+
+    /// <summary><see cref="Observe(LayoutAreaHost)"/> for a page other than the host's own — the
+    /// index an asked supplier falls back to when its provider declines the page.</summary>
+    /// <param name="host">The layout-area host rendering the index.</param>
+    /// <param name="currentPath">The page being read.</param>
+    internal static IObservable<NodeNavigation?> Observe(LayoutAreaHost host, string currentPath)
     {
-        var currentPath = host.Hub.Address.ToString();
         var meshService = host.Hub.ServiceProvider.GetService<IMeshService>();
         if (string.IsNullOrEmpty(currentPath) || meshService is null)
             return Observable.Return<NodeNavigation?>(null);
@@ -136,7 +142,7 @@ public static class DefaultNodeNavigation
         // On the root's OWN page the root is the node being read: ObservePartitionRoot answers a
         // constant null for a single-segment path (no DISTINCT root), which would drop the root's
         // name and icon from the rail heading exactly there.
-        var rootNode = string.Equals(currentPath, root, StringComparison.Ordinal)
+        var rootNode = string.Equals(host.Hub.Address.ToString(), root, StringComparison.Ordinal)
             ? host.Workspace.GetMeshNodeStream()
                 .Select(node => (MeshNode?)node)
                 .Catch<MeshNode?, Exception>(ex =>
@@ -190,7 +196,14 @@ public static class DefaultNodeNavigation
                     var nodes = RenderedRows(
                         shown.Select(l => (l.Visible, l.Cap)),
                         onPath.OfType<MeshNode>().Concat(rootRow is null ? [] : [rootRow]));
-                    return (Nodes: nodes, Views: views);
+                    var loaded = read.SelectMany(l => l.Rows.Nodes.Values)
+                        .Concat(onPath.OfType<MeshNode>())
+                        .Concat(rootRow is null ? [] : [rootRow])
+                        .Where(n => !LastSegment(n.Path).StartsWith('_'))
+                        .GroupBy(n => n.Path, StringComparer.Ordinal)
+                        .Select(g => g.First())
+                        .ToImmutableList();
+                    return (Nodes: nodes, Views: views, Loaded: loaded);
                 })
                 // A folder OFF the reader's path is listed but not opened — yet whether it has
                 // children decides whether its line offers an expander. One bounded probe per such
@@ -198,7 +211,9 @@ public static class DefaultNodeNavigation
                 // the levels are read once for both halves.
                 .Publish(tree => tree.CombineLatest(
                     FolderProbes(meshService, tree.Select(t => UnloadedFolders(t.Nodes, root, pathLevels)), viewer, logger),
-                    (t, withChildren) => Build(root, t.Nodes, currentPath, t.Views, labels, withChildren)))),
+                    (t, withChildren) => Build(root, t.Nodes, currentPath, t.Views, labels, withChildren) is { } index
+                        ? index with { LoadedRows = t.Loaded }
+                        : null))),
             ex => logger?.LogWarning(ex,
                 "The default index query for {Root} faulted — the page renders without its index",
                 root));

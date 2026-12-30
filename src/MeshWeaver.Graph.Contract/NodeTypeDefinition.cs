@@ -165,6 +165,15 @@ public record NodeTypeDefinition : IDeclaresSourceGenerators
     public NodeTypeListView? ListView { get; init; }
 
     /// <summary>
+    /// When <c>true</c>, pages of this type supply the left-hand index of the pages AROUND them too.
+    /// A page whose own type registers no <c>INodeNavigationProvider</c> takes its index from the
+    /// nearest page above that has one: that page itself, or one of its direct children, when its type
+    /// declares this. Set it on a type that registers a provider answering
+    /// <c>GetNavigation(host, pagePath)</c>. See <c>Doc/Architecture/SuppliedNavigationRail</c>.
+    /// </summary>
+    public bool SuppliesIndex { get; init; }
+
+    /// <summary>
     /// Default namespace where instances of this type should be created.
     /// Empty string means root (top-level). Null means no default.
     /// Pre-selects the namespace in the Create form but does not restrict choices.
