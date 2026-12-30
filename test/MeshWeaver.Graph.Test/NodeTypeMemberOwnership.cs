@@ -117,6 +117,8 @@ internal static class NodeTypeMemberOwnership
         // The type's short version-retention window (Doc/Architecture/DataRetention → "Short-lived history").
         nameof(NodeTypeDefinition.HistoryMaxAge),
         nameof(NodeTypeDefinition.ListView),
+        // The type's pages supply the index of the pages around them (Doc/Architecture/SuppliedNavigationRail).
+        nameof(NodeTypeDefinition.SuppliesIndex),
         nameof(NodeTypeDefinition.StampedFields),
         nameof(NodeTypeDefinition.Tests),
     ];
