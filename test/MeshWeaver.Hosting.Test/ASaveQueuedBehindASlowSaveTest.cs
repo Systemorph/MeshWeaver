@@ -15,6 +15,7 @@ using MeshWeaver.Hosting.Persistence;
 using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
+using MeshWeaver.Testing.FaultInjection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -84,7 +85,7 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         {
             services.AddSingleton<IPostCommitFlush>(sp => new HoldingFlush(sp.GetRequiredService<IMessageHub>(), _held));
             return services;
-        }));
+        }).AddFaultInjectingStorageOverTheChain());
 
     /// <summary>A stored node whose next storage write is held: just created, or saved once since.</summary>
     private async Task<(string Path, HeldFlush Flush)> NewNode(CancellationToken ct, bool savedOnce = true)
@@ -302,7 +303,16 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         await ShouldEndAs(b, "first", ct);
     }
 
-    private void EndTheOwner(string path) => Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never)!.Dispose();
+    /// <summary>The owner goes away; what it holds unstored is lost with it, or stored on its way out.</summary>
+    private async Task EndTheOwner(string path, bool stateIsLost, CancellationToken ct)
+    {
+        var owner = Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never)!;
+        using var refused = stateIsLost
+            ? Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>().RefuseWritesAsJudged(path)
+            : null;
+        owner.Dispose();
+        await Answer(owner.DisposalCompleted, ct).WaitAsync(TestTimeouts.Convergence, ct);
+    }
 
     /// <summary>One write as the queue starts it, with a place in the order that the test chooses.</summary>
     private Task<Notification<MeshNode>> SaveInOrder(string path, QueuedWriteOrder order,
@@ -353,7 +363,7 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         await Reached(flush, ct);
         var later = Save(path, n => n);
         (await AnsweredWithin(first, PastTheQueueBound, ct)).Should().BeFalse("CONTROL: the queue went on without it");
-        EndTheOwner(path);
+        await EndTheOwner(path, stateIsLost: true, ct);
         var answer = await first.WaitAsync(TodaysLimit, ct);
         answer.Kind.Should().Be(NotificationKind.OnNext, answer.Exception?.Message ?? "nothing newer was applied");
         (await later.WaitAsync(TodaysLimit, ct)).Kind.Should().Be(NotificationKind.OnNext);
@@ -389,7 +399,7 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
             HandedBaseVersion = live.Version
         }, Name("first"), live with { Version = live.Version + 10 });
         await Reached(flush, ct);
-        EndTheOwner(path);
+        await EndTheOwner(path, stateIsLost: true, ct);
         var answer = await save.WaitAsync(TodaysLimit, ct);
         answer.Kind.Should().Be(NotificationKind.OnNext, answer.Exception?.Message ?? "nothing newer was applied");
         await ShouldEndAs(path, "first", ct);
@@ -419,8 +429,10 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
     /// count has moved on. A line can be there twice: the owner stored it on its way out, and the repeat adds
     /// it again.
     /// </summary>
-    [Fact(Timeout = 120_000)]
-    public async Task TwoAddedLines_AreBothKept_WhenTheirOwnerGoesAway()
+    [Theory(Timeout = 120_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TwoAddedLines_AreBothKept_WhenTheirOwnerGoesAway(bool stateIsLost)
     {
         var ct = TestContext.Current.CancellationToken;
         var path = $"{TestPartition}/log-{Guid.NewGuid().ToString("N")[..8]}";
@@ -439,10 +451,14 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         (await AnsweredWithin(second, PastTheQueueBound, ct)).Should().BeFalse("CONTROL: neither is stored");
         first.IsCompleted.Should().BeFalse("CONTROL: neither is stored");
         flush.All = false;
-        EndTheOwner(path);
+        await EndTheOwner(path, stateIsLost, ct);
         var answers = new[] { await first.WaitAsync(TodaysLimit, ct), await second.WaitAsync(TodaysLimit, ct) };
         Output.WriteLine($"answers: {answers[0].Kind}, {answers[1].Kind}; stored version {(await Stored(path))!.Version}");
-        (await Stored(path))!.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Messages.Select(m => m.Message)
-            .Distinct().Order().Should().Equal("one", "two");
+        var lines = (await Stored(path))!.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Messages.Select(m => m.Message).ToArray();
+        lines.Distinct().Order().Should().Equal("one", "two");
+        if (!stateIsLost)
+            return;
+        lines.Should().Equal("one", "two");
+        answers.Should().OnlyContain(a => a.Kind == NotificationKind.OnNext, "nothing newer was applied when each was repeated");
     }
 }
