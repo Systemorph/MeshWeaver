@@ -51,7 +51,12 @@ node stream; there is no hand-rolled form or replica.
 The remote instance needs nothing but its existing MCP surface (`get` / `create` / `update` /
 `delete` / `search`, reached through `McpRemoteMeshClient` with `Authorization: Bearer` — the
 same client the mirror feature uses). All sync logic runs on the instance that holds the
-registration, exactly like a SharePoint/OneDrive sync client:
+registration, exactly like a SharePoint/OneDrive sync client.
+
+An `update` replaces the whole node, and `IRemoteMeshClient.Get` reads the remote copy as the content type of
+this build: a member only the remote's build declares is lost there. A caller that is about to update reads
+with `GetWithRawContent` instead, which leaves the content as the JSON the remote sent, and carries such
+members over. Everything that shows or stores a remote node keeps using `Get`.
 
 ```
 IMeshChangeFeed ──► InstanceSyncCoordinator (IHostedService, one per process)

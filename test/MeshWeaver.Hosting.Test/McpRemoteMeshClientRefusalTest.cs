@@ -64,6 +64,55 @@ public class McpRemoteMeshClientRefusalTest
         node?.Name.Should().Be("Deck");
     }
 
+    /// <summary>The content as it was sent, with the member no type here declares.</summary>
+    [Theory]
+    [InlineData("""{"id":"a","namespace":"S","name":"Page","content":{"$type":"Unknown","text":"t","addedLater":{"x":[1]}}}""", true)]
+    [InlineData("""{"id":"a","namespace":"S","name":"Page","content":{"$type":"KnownContent","text":"t","addedLater":{"x":[1]}}}""", true)]
+    [InlineData("""{"id":"a","namespace":"S","name":"Page"}""", false)]
+    [InlineData("""{"id":"a","namespace":"S","name":"Page","content":null}""", false)]
+    public async Task GetWithRawContent_KeepsEveryMemberTheRemoteSent(string answer, bool hasContent)
+    {
+        await using var remote = await FakeRemote.Start(answer, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new KnownContentConverter() },
+        });
+
+        var node = await remote.Client.GetWithRawContent("S/a").Should().Emit();
+
+        node?.Name.Should().Be("Page");
+        if (hasContent)
+            ((JsonElement)(node?.Content ?? default(JsonElement))).GetProperty("addedLater").GetRawText().Should().Be("""{"x":[1]}""");
+        else
+            node?.Content.Should().BeNull();
+        if (answer.Contains("KnownContent"))
+            (await remote.Client.Get("S/a").Should().Emit())?.Content.Should().Be(new KnownContent("t"), "Get reads it as the type");
+    }
+
+    [Fact]
+    public async Task GetWithRawContent_AnAbsentPage_IsNull()
+    {
+        await using var remote = await FakeRemote.Start($"Not found: {Path}");
+
+        (await remote.Client.GetWithRawContent(Path).Should().Emit()).Should().BeNull();
+    }
+
+    private sealed record KnownContent(string Text);
+
+    /// <summary>Reads content that names the known type as that type, as a hub's options do.</summary>
+    private sealed class KnownContentConverter : System.Text.Json.Serialization.JsonConverter<object>
+    {
+        public override object? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            var element = JsonElement.ParseValue(ref reader);
+            return element.TryGetProperty("$type", out var type) && type.GetString() == nameof(KnownContent)
+                ? element.Deserialize<KnownContent>(options)
+                : element;
+        }
+
+        public override void Write(Utf8JsonWriter writer, object value, JsonSerializerOptions options) =>
+            JsonSerializer.Serialize(writer, value, value.GetType(), options);
+    }
+
     [Theory]
     [InlineData("create", "Created: Space/content/Deck-2026.pdf", false)]
     [InlineData("create", "Created: Space/content/Deck-2026.pdf\nWarning: 1 dead link", false)]
@@ -92,22 +141,22 @@ public class McpRemoteMeshClientRefusalTest
             .Should().Emit();
 
     /// <summary>A server that answers every tool call with one text, as the remote tools do.</summary>
-    private sealed class FakeRemote(WebApplication server, string answer) : IAsyncDisposable
+    private sealed class FakeRemote(WebApplication server, string answer, JsonSerializerOptions options) : IAsyncDisposable
     {
         private McpRemoteMeshClient? client;
 
         public string? CalledTool { get; private set; }
 
         public McpRemoteMeshClient Client =>
-            client ??= new McpRemoteMeshClient(server.Urls.Single(), "token", new JsonSerializerOptions());
+            client ??= new McpRemoteMeshClient(server.Urls.Single(), "token", options);
 
-        public static async Task<FakeRemote> Start(string answer)
+        public static async Task<FakeRemote> Start(string answer, JsonSerializerOptions? options = null)
         {
             var builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             var server = builder.Build();
             server.Urls.Add("http://127.0.0.1:0");
-            var remote = new FakeRemote(server, answer);
+            var remote = new FakeRemote(server, answer, options ?? new JsonSerializerOptions());
             server.MapPost("/mcp", (Delegate)remote.Handle);
             await server.StartAsync(TestContext.Current.CancellationToken);
             return remote;
