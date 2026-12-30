@@ -544,7 +544,10 @@ public static class MeshNodeBindingExtensions
     /// (<c>object</c> / <see cref="JsonElement"/> / <see cref="JsonObject"/>) member, or any key when
     /// the root type is unknown. Those keys are data, not member names — renaming
     /// <c>defaultValues/CustomKey</c> to <c>customKey</c> would store the value where a
-    /// case-sensitive lookup for <c>CustomKey</c> never finds it.</para></summary>
+    /// case-sensitive lookup for <c>CustomKey</c> never finds it.</para>
+    ///
+    /// <para>Clearing (a null value) removes the key where the reader cannot hold a null — see
+    /// <see cref="NullIsNoValue"/>.</para></summary>
     /// <param name="root">The object the pointer resolves against.</param>
     /// <param name="pointer">The field path, <c>/</c>-separated.</param>
     /// <param name="value">The value to write.</param>
@@ -560,7 +563,34 @@ public static class MeshNodeBindingExtensions
         JsonNode current = root;
         for (var i = 0; i < segments.Length - 1; i++)
             current = DescendForWrite(current, segments[i], pointer, names[i]);
+        if (value is null && current is JsonObject map && ExistingKeyOrSelf(map, segments[^1]) is var key
+            && NullIsNoValue(segments, rootType, map[key]))
+        {
+            map.Remove(key);
+            return;
+        }
         AssignLeaf(current, segments[^1], value, pointer, names[^1]);
+    }
+
+    private static string ExistingKeyOrSelf(JsonObject obj, string segment) => ExistingKey(obj, segment) ?? segment;
+
+    /// <summary>
+    /// Whether clearing the leaf must REMOVE its key, because the reader could not hold a null there: an
+    /// entry of a map with non-nullable values (<c>contextWindowTokens/{model id}</c>, a map to
+    /// <c>int</c>). A stored null there made the WHOLE content fail to deserialize. When no CLR type is
+    /// known, a number or a switch is treated the same way, and a key that is not there stays away: absent
+    /// reads as "not set" for every member type, null only for some.
+    /// </summary>
+    /// <param name="segments">The field path.</param>
+    /// <param name="rootType">The CLR type of the root, or null when unknown.</param>
+    /// <param name="existing">The value stored under the key now.</param>
+    private static bool NullIsNoValue(string[] segments, Type? rootType, JsonNode? existing)
+    {
+        if (rootType is null)
+            return existing?.GetValueKind() is null or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False;
+        return ContainerType(segments, rootType) is { } container
+               && DictionaryValueType(container) is { IsValueType: true } value
+               && Nullable.GetUnderlyingType(value) is null;
     }
 
     /// <summary>The key a write lands on: the existing key (case-insensitively), else the member's
@@ -574,11 +604,21 @@ public static class MeshNodeBindingExtensions
     /// member (a dictionary key, an array index, anything below an untyped member, or an unknown root).
     /// </summary>
     private static string?[] SerializedNames(string[] segments, Type? rootType, JsonNamingPolicy? namingPolicy)
+        => Walk(segments, rootType, namingPolicy).Names;
+
+    /// <summary>The CLR type of the object the LAST segment is a key of, or null when unknown.</summary>
+    private static Type? ContainerType(string[] segments, Type? rootType)
+        => Walk(segments, rootType, null).Container;
+
+    private static (string?[] Names, Type? Container) Walk(string[] segments, Type? rootType, JsonNamingPolicy? namingPolicy)
     {
         var names = new string?[segments.Length];
+        Type? container = null;
         var type = rootType;
         for (var i = 0; i < segments.Length && type is not null; i++)
         {
+            if (i == segments.Length - 1)
+                container = type;
             var segment = segments[i];
             if (DictionaryValueType(type) is { } dictionaryValue)
             {
@@ -601,7 +641,7 @@ public static class MeshNodeBindingExtensions
             names[i] = JsonNameAttribute(property) ?? namingPolicy?.ConvertName(property.Name) ?? property.Name;
             type = property.PropertyType;
         }
-        return names;
+        return (names, container);
     }
 
     private static string? JsonNameAttribute(System.Reflection.PropertyInfo property)
