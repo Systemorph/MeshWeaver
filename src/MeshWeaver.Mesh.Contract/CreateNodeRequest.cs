@@ -821,6 +821,19 @@ public record CreateOrUpdateNodeRequest(MeshNode Node)
     public bool AllowUnresolvableNodeType { get; init; }
 
     /// <summary>
+    /// The NodeType definition nodes the package being installed ships itself and a closed host
+    /// withholds (#9830). The NodeType check of THIS write counts them as existing; it is not skipped,
+    /// and every other type is judged as before.
+    ///
+    /// <para><b>Honoured only when all of this holds:</b> the request arrives as System (the
+    /// installer's own identity), this host runs a closed type set, the written node is a partition
+    /// root, and the list holds a real NodeType definition at exactly the path the root names, below
+    /// that root. Otherwise the member has no effect. <c>PackageInstaller</c> is its only writer
+    /// (<c>ShippedNodeTypesGuard</c>). <c>Doc/Architecture/ClosedTypeSet</c> → "Package installs".</para>
+    /// </summary>
+    public ImmutableList<MeshNode>? ShippedNodeTypes { get; init; }
+
+    /// <summary>
     /// 🚨 <b>The version PRECONDITION of a write that carries a whole-node snapshot.</b> Set it to the
     /// <see cref="MeshNode.Version"/> the caller's snapshot was taken at, and the UPDATE branch
     /// refuses the write when the node has since moved PAST that version — the stored row or the
