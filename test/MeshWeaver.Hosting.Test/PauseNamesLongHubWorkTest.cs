@@ -247,7 +247,7 @@ public class AHubsLongWorkIsNamedInThePauseTest : HubTestBase
 
     private const string HostId = "an-address-nobody-may-read-in-the-log";
     private readonly HubWorkTimes work = new(TimeProvider.System);
-    private readonly ManualResetEventSlim release = new();
+    private int released;
 
     public AHubsLongWorkIsNamedInThePauseTest(ITestOutputHelper output) : base(output) => Services.AddSingleton(work);
 
@@ -255,7 +255,7 @@ public class AHubsLongWorkIsNamedInThePauseTest : HubTestBase
         configuration
             .WithHandler<SlowQuestion>((hub, request) =>
             {
-                release.Wait(TestTimeouts.Convergence);
+                SpinWait.SpinUntil(() => Volatile.Read(ref released) == 1, TestTimeouts.Convergence);
                 hub.Post(new Answer(), o => o.ResponseFor(request));
                 return request.Processed();
             })
@@ -296,7 +296,7 @@ public class AHubsLongWorkIsNamedInThePauseTest : HubTestBase
         }
         finally
         {
-            release.Set();
+            Volatile.Write(ref released, 1);
         }
     }
 }
