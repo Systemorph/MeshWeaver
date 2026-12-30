@@ -171,7 +171,7 @@ What this does **not** cover:
 
 - A write on the owning hub itself (`GetMeshNodeStream()` without a path) does not use this queue. It runs once, in the owner's turn, and is never repeated, so it keeps its order; but it is answered when it is applied, not when it is stored. An `Overwrite` takes its turn in the queue and counts as a later write, and is never repeated either; it too is answered before it is stored.
 - "The node already holds the change" compares every field. When a counter in the patch has moved on since, a write whose text is in place still ends with the error.
-- A repeat that adds an entry with a new id or time stamp adds it a second time when the owner had stored the first one on its way out.
+- A repeat that adds an entry with a new id or time stamp adds it a second time when the store already held the first one. That happens when the owner's own save stored it while the write itself was still unanswered.
 - Two writers in different processes have no order between them; the repeat of one is still decided on the state it finds.
 - A write that changes nothing in a process that does not own the node knows only the unanswered writes of its own queue, not another process's running storage write.
 - The owner answers a write as applied after 10 s although its storage write still runs (`FLUSH_OUTLIVED_BOUND`). If the store then refuses it, or the process ends first, that writer has already been told "saved". Until something is stored, the node's next save goes to the store again.

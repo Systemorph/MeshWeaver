@@ -85,7 +85,7 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         {
             services.AddSingleton<IPostCommitFlush>(sp => new HoldingFlush(sp.GetRequiredService<IMessageHub>(), _held));
             return services;
-        }).AddFaultInjectingStorageOverTheChain());
+        })).AddFaultInjectingStorageOverTheChain();
 
     /// <summary>A stored node whose next storage write is held: just created, or saved once since.</summary>
     private async Task<(string Path, HeldFlush Flush)> NewNode(CancellationToken ct, bool savedOnce = true)
@@ -303,13 +303,19 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         await ShouldEndAs(b, "first", ct);
     }
 
-    /// <summary>The owner goes away; what it holds unstored is lost with it, or stored on its way out.</summary>
-    private async Task EndTheOwner(string path, bool stateIsLost, CancellationToken ct)
+    /// <summary>The owner goes away; the store takes nothing it writes on its way out.</summary>
+    private async Task EndTheOwner(string path, CancellationToken ct)
+    {
+        using var refused = StoreRefuses(path);
+        await EndTheOwnerOnly(path, ct);
+    }
+
+    private FaultSwitch StoreRefuses(string path) =>
+        Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>().RefuseWritesAsJudged(path);
+
+    private async Task EndTheOwnerOnly(string path, CancellationToken ct)
     {
         var owner = Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never)!;
-        using var refused = stateIsLost
-            ? Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>().RefuseWritesAsJudged(path)
-            : null;
         owner.Dispose();
         await Answer(owner.DisposalCompleted, ct).WaitAsync(TestTimeouts.Convergence, ct);
     }
@@ -363,7 +369,7 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         await Reached(flush, ct);
         var later = Save(path, n => n);
         (await AnsweredWithin(first, PastTheQueueBound, ct)).Should().BeFalse("CONTROL: the queue went on without it");
-        await EndTheOwner(path, stateIsLost: true, ct);
+        await EndTheOwner(path, ct);
         var answer = await first.WaitAsync(TodaysLimit, ct);
         answer.Kind.Should().Be(NotificationKind.OnNext, answer.Exception?.Message ?? "nothing newer was applied");
         (await later.WaitAsync(TodaysLimit, ct)).Kind.Should().Be(NotificationKind.OnNext);
@@ -399,7 +405,7 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
             HandedBaseVersion = live.Version
         }, Name("first"), live with { Version = live.Version + 10 });
         await Reached(flush, ct);
-        await EndTheOwner(path, stateIsLost: true, ct);
+        await EndTheOwner(path, ct);
         var answer = await save.WaitAsync(TodaysLimit, ct);
         answer.Kind.Should().Be(NotificationKind.OnNext, answer.Exception?.Message ?? "nothing newer was applied");
         await ShouldEndAs(path, "first", ct);
@@ -426,8 +432,8 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
     /// <summary>
     /// Two lines are added and their owner goes away before either save was answered: both are in the log
     /// afterwards. The first save may end with an error although its line is there, because the log's line
-    /// count has moved on. A line can be there twice: the owner stored it on its way out, and the repeat adds
-    /// it again.
+    /// count has moved on. A line can be there twice: the store held it before the owner went away, and the
+    /// repeat adds it again.
     /// </summary>
     [Theory(Timeout = 120_000)]
     [InlineData(false)]
@@ -440,7 +446,9 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         {
             Name = "log", NodeType = "Markdown", State = MeshNodeState.Active, Content = new ActivityLog("test"),
         }).Should().Within(TestTimeouts.Convergence).Emit("the log", ct);
+        var created = (await Stored(path))!.Version;
         var flush = _held[path] = new HeldFlush { All = true };
+        using var refused = stateIsLost ? StoreRefuses(path) : null;
         Func<MeshNode, MeshNode> Line(string text) => n => n with
         {
             Content = n.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Append([new LogMessage(text, LogLevel.Information)])
@@ -451,7 +459,9 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         (await AnsweredWithin(second, PastTheQueueBound, ct)).Should().BeFalse("CONTROL: neither is stored");
         first.IsCompleted.Should().BeFalse("CONTROL: neither is stored");
         flush.All = false;
-        await EndTheOwner(path, stateIsLost, ct);
+        await EndTheOwnerOnly(path, ct);
+        (await Stored(path))!.Version.Should().Be(stateIsLost ? created : created + 2, "CONTROL: what the store holds of the two lines");
+        refused?.Dispose();
         var answers = new[] { await first.WaitAsync(TodaysLimit, ct), await second.WaitAsync(TodaysLimit, ct) };
         Output.WriteLine($"answers: {answers[0].Kind}, {answers[1].Kind}; stored version {(await Stored(path))!.Version}");
         var lines = (await Stored(path))!.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Messages.Select(m => m.Message).ToArray();
