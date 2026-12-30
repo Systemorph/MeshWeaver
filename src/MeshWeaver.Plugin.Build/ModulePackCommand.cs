@@ -66,6 +66,9 @@ public static class ModulePackCommand
     private static readonly Regex RevisionShape =
         new(@"^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$", RegexOptions.Compiled);
 
+    private static readonly Regex Sha256Shape =
+        new(@"^[0-9a-f]{64}\z", RegexOptions.Compiled);
+
     private static readonly Regex VersionShape =
         new(@"^\d+(\.\d+){1,3}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$", RegexOptions.Compiled);
 
@@ -207,6 +210,11 @@ public static class ModulePackCommand
                                               content-addressed build must state the commit that
                                               BUILT them, or the field restates the very defect it
                                               exists to close.
+                  --builder-inputs <sha256>   the hash of WHAT THE BUNDLE IS BUILT WITH: the module
+                                              builder's sources and the inputs the producing
+                                              repository declares — recorded in the manifest as
+                                              builderInputs. Optional, and a record only: a bundle
+                                              that states none says nothing about its builder
                   --with <fileName>           an additional closure file from <moduleOutputDir>
                                               (repeatable). <name>.dll is always included, and its
                                               .pdb rides along when present.
@@ -275,6 +283,7 @@ public static class ModulePackCommand
         string? graphDll = null;
         string? statedFrameworkMvid = null;
         string? sourceCommit = null;
+        string? builderInputs = null;
         var extras = new List<string>();
         var extraNatives = new List<string>();
         var ownPlatform = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -309,6 +318,9 @@ public static class ModulePackCommand
                     break;
                 case "--source-commit" when i + 1 < args.Length:
                     sourceCommit = args[++i].Trim();
+                    break;
+                case "--builder-inputs" when i + 1 < args.Length:
+                    builderInputs = args[++i];
                     break;
                 case "--with" when i + 1 < args.Length:
                     extras.Add(args[++i]);
@@ -499,6 +511,15 @@ public static class ModulePackCommand
                 + "[ModuleLoad] line, so a blank or padded one would render as a field nobody can "
                 + "read rather than as the '(unrecorded)' that says nobody stated it. Omit the flag "
                 + "to record nothing.");
+            return 2;
+        }
+
+        // MeshWeaver.Plugins#7184. Optional like the commit, and like it never written as something it is not.
+        if (builderInputs is not null && !Sha256Shape.IsMatch(builderInputs))
+        {
+            Console.Error.WriteLine(
+                $"error: --builder-inputs '{builderInputs}' is not a sha256 (64 lowercase hex characters). "
+                + "Omit the flag to record nothing.");
             return 2;
         }
 
@@ -869,6 +890,8 @@ public static class ModulePackCommand
                 // Omitted entirely when unstated (WhenWritingNull below), so a consumer reading an
                 // absent field and a consumer reading an older bundle answer the same thing.
                 sourceCommit,
+                // MeshWeaver.Plugins#7184 — what the bytes were built WITH. Omitted when unstated.
+                builderInputs,
                 module = new { assemblyName = moduleName, assemblies = closure, minMeshVersion,
                     staticAssets = staticAssets.Count > 0 ? staticAssets : null,
                     // #4126 — DECLARED, like every other section, so BundleReader never enumerates
