@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
@@ -20,73 +21,108 @@ namespace MeshWeaver.Hosting.Test;
 /// <c>FLUSH_OUTLIVED_BOUND</c>, which reads the same for a slow store, for a queue in front of it and for
 /// work done on its answer. Each case holds a save in exactly one of those places, on the real lane and the
 /// real write budget, and reads the place back from the line.
+///
+/// <para>No case holds for a fixed time: a runner that stalls would use it up before the save is there. The
+/// hold ends when the save's own clock says it has waited in that place for longer than the bound.</para>
 /// </summary>
 public class ASlowSaveSaysWhereItWaitedTest
 {
-    private static readonly TimeSpan Held = TimeSpan.FromMilliseconds(400);
+    private static readonly TimeSpan Bound = TimeSpan.FromMilliseconds(200);
     private static readonly JsonSerializerOptions Options = new();
 
     private static MeshNode Node(string id) => new(id, "P/Docs") { Name = id, NodeType = "Markdown", Version = 1 };
 
     private static IIoPool Budget(IoPoolRegistry pools) => pools.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres");
 
-    private static async Task<IReadOnlyDictionary<string, long>> SlowSave(
-        IoPoolRegistry pools, Func<Task>? inStore = null, Action? onAnswer = null)
+    /// <summary>Saves while <paramref name="hold"/> keeps the save in one place, and reads that place from the line.</summary>
+    /// <param name="pools">The process's pools.</param>
+    /// <param name="hold">What keeps the save; it is released once the save has waited past the bound.</param>
+    /// <param name="place">The place the line must name.</param>
+    /// <param name="spentThere">The same place on the save's own clock.</param>
+    /// <param name="inStore">The save's work in the store.</param>
+    /// <param name="onAnswer">The caller's work on the answer; it gets the wait for the bound.</param>
+    private static async Task SlowSave(
+        IoPoolRegistry pools, Hold hold, string place, Func<StoreWriteWaits, TimeSpan> spentThere,
+        Func<Task>? inStore = null, Action<Func<bool>>? onAnswer = null)
     {
         var log = new RecordingLogger();
-        var lane = pools.GetSerialLane("pg:Postgres:p/docs", Budget(pools));
+        var registry = new RecentlyDeletedRegistry();
         using var guard = new SubtreeDeletionGuardStorageAdapter(
-            new LaneStore(lane, inStore ?? (() => Task.CompletedTask)), new RecentlyDeletedRegistry(), log)
+            new LaneStore(pools.GetSerialLane("pg:Postgres:p/docs", Budget(pools)), inStore ?? (() => Task.CompletedTask)),
+            registry, log)
         {
-            SlowSaveAfter = Held / 2,
+            SlowSaveAfter = Bound,
         };
-        using var save = guard.Write(Node("n"), Options).Subscribe(_ => onAnswer?.Invoke());
-        var line = await Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L)
-            .SelectMany(_ => log.Lines)
+
+        TimeSpan Spent() => registry.ReadAdmittedWrites("P", rowOnly: false).Writes.Values
+            .SelectMany(write => write.Place?.Positions ?? [])
+            .Select(position => spentThere(position.Entry.Spent()))
+            .DefaultIfEmpty().Max();
+
+        var sinceBefore = Stopwatch.StartNew();
+        var heldAtRelease = TimeSpan.Zero;
+        bool PastTheBound() => (heldAtRelease = Spent()) >= Bound;
+
+        using var save = guard.Write(Node("n"), Options).Subscribe(_ => onAnswer?.Invoke(PastTheBound));
+        if (onAnswer is null)
+            await Poll().Select(_ => PastTheBound()).Where(past => past)
+                .Should().Within(TestTimeouts.Convergence).Emit($"the save waits in '{place}' for as long as it is held there");
+        hold.Release();
+
+        var line = await Poll().SelectMany(_ => log.Lines)
             .Where(l => l.StartsWith(SubtreeDeletionGuardStorageAdapter.SlowSavePrefix, StringComparison.Ordinal))
             .Should().Within(TestTimeouts.Convergence).Emit("a save slower than the bound says where it waited");
+        var allElse = sinceBefore.Elapsed - heldAtRelease;
+
         line.Should().Contain("path=P/Docs/n");
-        return Regex.Matches(line, @"(\w+)=(\d+)ms").ToDictionary(m => m.Groups[1].Value, m => long.Parse(m.Groups[2].Value));
+        var waits = Regex.Matches(line, @"(\w+)=(\d+)ms").ToDictionary(m => m.Groups[1].Value, m => long.Parse(m.Groups[2].Value));
+        waits[place].Should().BeGreaterThanOrEqualTo((long)heldAtRelease.TotalMilliseconds, "the save was held there");
+        // Not "less than the held place": a stall of the runner is honestly charged to whatever ran then.
+        foreach (var other in new[] { "lane", "slot", "store", "after", "elsewhere" }.Where(p => p != place))
+            waits[other].Should().BeLessThanOrEqualTo((long)allElse.TotalMilliseconds,
+                $"the time held in '{place}' is not charged to '{other}' as well");
     }
 
-    private static void OnlyIn(string place, IReadOnlyDictionary<string, long> waits)
-    {
-        waits[place].Should().BeGreaterThanOrEqualTo((long)Held.TotalMilliseconds / 2, "the save was held there");
-        foreach (var other in new[] { "lane", "slot", "store", "after", "elsewhere" }.Where(p => p != place))
-            waits[other].Should().BeLessThan(waits[place], $"the save was held in '{place}', not in '{other}'");
-    }
+    private static IObservable<long> Poll() => Observable.Interval(TimeSpan.FromMilliseconds(10)).StartWith(0L);
 
     [Fact]
     public async Task BehindAnotherWriteOfItsSubtree_ItSaysLane()
     {
         using var pools = new IoPoolRegistry();
-        using var ahead = pools.GetSerialLane("pg:Postgres:p/docs", Budget(pools)).Run(Hold).Subscribe();
-        OnlyIn("lane", await SlowSave(pools));
+        var hold = new Hold();
+        using var ahead = pools.GetSerialLane("pg:Postgres:p/docs", Budget(pools)).Run(hold.Enter).Subscribe();
+        await hold.Holds(1);
+        await SlowSave(pools, hold, "lane", waits => waits.Lane);
     }
 
     [Fact]
     public async Task WithEveryWriteSlotTaken_ItSaysSlot()
     {
         using var pools = new IoPoolRegistry();
+        var hold = new Hold();
+        var slots = new IoPoolOptions().PostgresWrite;
         // Saves of OTHER partitions, one per slot: this save shares no lane with any of them.
-        using var others = Enumerable.Range(0, new IoPoolOptions().PostgresWrite)
-            .Select(i => pools.GetSerialLane($"pg:Postgres:other{i}/docs", Budget(pools)).Run(Hold))
+        using var others = Enumerable.Range(0, slots)
+            .Select(i => pools.GetSerialLane($"pg:Postgres:other{i}/docs", Budget(pools)).Run(hold.Enter))
             .Merge().Subscribe();
-        OnlyIn("slot", await SlowSave(pools));
+        await hold.Holds(slots);
+        await SlowSave(pools, hold, "slot", waits => waits.Slot);
     }
 
     [Fact]
     public async Task InTheStore_ItSaysStore()
     {
         using var pools = new IoPoolRegistry();
-        OnlyIn("store", await SlowSave(pools, inStore: () => Hold(CancellationToken.None)));
+        var hold = new Hold();
+        await SlowSave(pools, hold, "store", waits => waits.Store, inStore: () => hold.Enter(CancellationToken.None));
     }
 
     [Fact]
     public async Task InItsCallersWorkOnTheAnswer_ItSaysAfter()
     {
         using var pools = new IoPoolRegistry();
-        OnlyIn("after", await SlowSave(pools, onAnswer: () => SpinWait.SpinUntil(() => false, Held)));
+        await SlowSave(pools, new Hold(), "after", waits => waits.After,
+            onAnswer: pastTheBound => SpinWait.SpinUntil(pastTheBound, TestTimeouts.Convergence));
     }
 
     [Fact]
@@ -103,9 +139,29 @@ public class ASlowSaveSaysWhereItWaitedTest
         log.Lines.Should().BeEmpty();
     }
 
-    /// <summary>A write that stays in the store for <see cref="Held"/>.</summary>
-    private static Task<int> Hold(CancellationToken ct) =>
-        Observable.Timer(Held).Select(_ => 1).Await(ct);
+    /// <summary>Keeps every write that enters it in the store until it is released.</summary>
+    private sealed class Hold
+    {
+        private readonly AsyncSubject<int> _released = new();
+        private int _held;
+
+        public Task<int> Enter(CancellationToken ct)
+        {
+            Interlocked.Increment(ref _held);
+            return _released.Await(ct);
+        }
+
+        public void Release()
+        {
+            _released.OnNext(1);
+            _released.OnCompleted();
+        }
+
+        /// <summary>Waits until that many writes are held, so none of them can come after the measured save.</summary>
+        public async Task Holds(int writes)
+            => await Poll().Where(_ => Volatile.Read(ref _held) == writes)
+                .Should().Within(TestTimeouts.Convergence).Emit("the writes ahead are in the store");
+    }
 
     /// <summary>A store that writes on a lane, as the database backend does.</summary>
     private sealed class LaneStore(SerialWriteLane lane, Func<Task> inStore) : IStorageAdapter
