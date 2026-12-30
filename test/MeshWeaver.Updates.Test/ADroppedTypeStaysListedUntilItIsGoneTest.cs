@@ -5,6 +5,7 @@ using System.Reactive.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
+using MeshWeaver.Graph;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
@@ -32,6 +33,7 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
     private readonly string package = "Drop" + Guid.NewGuid().ToString("N")[..8];
     private readonly RefusesOneDelete refusal = new();
     private readonly AnswersInPart instances = new();
+    private readonly SaysWhetherASourceSyncs tracking = new();
 
     private string OldType => $"{package}/Old";
 
@@ -39,7 +41,8 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         base.ConfigureMesh(builder)
             .AddPluginCatalog()
             .AddFaultInjectingStorageOverTheChain()
-            .ConfigureServices(services => services.AddSingleton<INodeValidator>(refusal).AddSingleton<IMeshQueryProvider>(instances));
+            .ConfigureServices(services => services.AddSingleton<INodeValidator>(refusal).AddSingleton<IMeshQueryProvider>(instances)
+                .AddSingleton<IPartitionSourceTracking>(tracking));
 
     private FaultInjectingStorageAdapter Store => Mesh.ServiceProvider.GetRequiredService<FaultInjectingStorageAdapter>();
 
@@ -321,6 +324,135 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         (await Stored(below)).Should().BeNull();
     }
 
+    /// <summary>
+    /// The package has no newer version, so no update ever looks for what an earlier one left behind. The
+    /// start on a new platform build does, and it finds what the next update would find.
+    /// </summary>
+    [Fact]
+    public async Task ATypeDroppedBeforeThereWasAList_IsRemovedByTheNextStart_WhenThePackageDidNotChange()
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered: true);
+        await TheInstallIsLaterThanTheType();
+
+        await Start("v1");
+        (await Stored(OldType)).Should().BeNull("the package ships it no more and nothing uses it");
+        (await Stored($"{package}/Kept")).Should().NotBeNull("the package ships it");
+    }
+
+    [Fact]
+    public async Task AtAStart_ALeftoverTypeWithAnInstance_IsKeptMarkedAndListed()
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered: true);
+        await TheInstallIsLaterThanTheType();
+        var instance = await CreateInstance();
+
+        await Start("v1");
+        (await Definition(d => d.PendingRetirement is not null, "it still has an instance"))
+            .PendingRetirement.Should().Contain(instance);
+        (await Listed()).Should().Contain(OldType);
+    }
+
+    public enum Spared
+    {
+        WrittenHere, Claimed, SharedPartition, NewerThanTheInstall, AnotherVersionIsServed, Notify, Pinned, SyncedPartition, UnknownSync,
+    }
+
+    /// <summary>A start removes nothing that the next update would keep, or that no update would touch unattended.</summary>
+    [Theory]
+    [InlineData(Spared.WrittenHere)]
+    [InlineData(Spared.Claimed)]
+    [InlineData(Spared.SharedPartition)]
+    [InlineData(Spared.NewerThanTheInstall)]
+    [InlineData(Spared.AnotherVersionIsServed)]
+    [InlineData(Spared.Notify)]
+    [InlineData(Spared.Pinned)]
+    [InlineData(Spared.SyncedPartition)]
+    [InlineData(Spared.UnknownSync)]
+    public async Task AtAStart_WhatTheNextUpdateWouldNotRemove_Stays(Spared why)
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered: why != Spared.WrittenHere);
+        if (why != Spared.NewerThanTheInstall)
+            await TheInstallIsLaterThanTheType();
+        switch (why)
+        {
+            case Spared.Claimed:
+                await Claim(OldType);
+                break;
+            case Spared.SharedPartition:
+                await CreateAsSystem(MeshNode.FromPath($"{PackageInstaller.InstalledPartition}/{package}Two") with
+                {
+                    NodeType = PackageInstaller.PackageNodeType,
+                    Content = Manifest("v1") with { Id = package + "Two" },
+                });
+                break;
+            case Spared.Notify or Spared.Pinned:
+                await UpdateRecord(r => r with
+                {
+                    UpdatePolicy = why == Spared.Notify ? PackageUpdatePolicy.Notify : PackageUpdatePolicy.None,
+                    AutoUpdate = false,
+                    // Chosen by a person. The repair pass turns a policy nobody chose into the automatic one.
+                    UpdatePolicySetAt = DateTimeOffset.UtcNow,
+                });
+                break;
+            case Spared.SyncedPartition or Spared.UnknownSync:
+                tracking.Answer = why == Spared.SyncedPartition ? Observable.Return(true) : Observable.Empty<bool>();
+                break;
+        }
+
+        await Start(why == Spared.AnotherVersionIsServed ? "v2" : "v1");
+        (await Stored(OldType)).Should().NotBeNull();
+        (await StoredMark()).Should().BeNull();
+        (await Listed()).Should().NotContain(OldType);
+    }
+
+    /// <summary>A listing with a gap removes nothing, and does not count as the search of this start.</summary>
+    [Theory]
+    [InlineData(Answer.Incomplete)]
+    [InlineData(Answer.Fault)]
+    [InlineData(Answer.None)]
+    public async Task AtAStart_AnIncompleteListing_RemovesNothing_AndTheNextPassAsksAgain(Answer answer)
+    {
+        await Install("v1", withOldType: false);
+        await LeaveBehind(delivered: true);
+        await TheInstallIsLaterThanTheType();
+
+        instances.Of = (PackageInstaller.PackageNodeType, answer);
+        await Start("v1");
+        (await Stored(OldType)).Should().NotBeNull("it may be another package's");
+
+        instances.Of = null;
+        await Start("v1");
+        (await Stored(OldType)).Should().BeNull("this time the list was whole and names no other package");
+    }
+
+    // What a starting portal does with an installed package: the repair pass over the install records, then the
+    // reconcile against what the source serves.
+    private async Task Start(string served)
+    {
+        await Mesh.ServiceProvider.GetRequiredService<InstalledPackageRepairService>().RunRepair()
+            .Should().Within(TestTimeouts.CrossSilo).Emit(cancellationToken: TestContext.Current.CancellationToken);
+        await Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => PackageUpdateReconciler.ReconcileInstalled(
+                Mesh, new ServesNoFiles(), "HEAD", [Manifest(served) with { ModuleVersion = served }], "test",
+                Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance))
+            .Should().Within(TestTimeouts.CrossSilo).Emit(cancellationToken: TestContext.Current.CancellationToken);
+    }
+
+    // The record of an update that ran after the type was there and, before #10401, did not look for it.
+    private Task TheInstallIsLaterThanTheType() => UpdateRecord(r => r with { InstalledAtUtc = DateTimeOffset.UtcNow.AddMinutes(1) });
+
+    private async Task UpdateRecord(Func<PackageManifest, PackageManifest> change)
+    {
+        var path = $"{PackageInstaller.InstalledPartition}/{package}";
+        await Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => Mesh.GetMeshNodeStream(path).Update<PackageManifest>(change))
+            .Take(1)
+            .Should().Within(TestTimeouts.Convergence).Emit("the record is written", cancellationToken: TestContext.Current.CancellationToken);
+    }
+
     private Task LeaveBehind(bool delivered) =>
         CreateAsSystem(MeshNode.FromPath(OldType) with
         {
@@ -496,6 +628,21 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
             Observable.Return<IReadOnlyCollection<QueryResult>>([]);
 
         public IObservable<T?> Select<T>(string path, string property, JsonSerializerOptions options) => Observable.Return<T?>(default);
+    }
+
+    private sealed class SaysWhetherASourceSyncs : IPartitionSourceTracking
+    {
+        public IObservable<bool> Answer { get; set; } = Observable.Return(false);
+
+        public IObservable<bool> IsTracked(string partition) => Answer;
+    }
+
+    private sealed class ServesNoFiles : IPackageSource
+    {
+        public IObservable<IReadOnlyList<PackageManifest>> ListPackages(string gitRef) => Observable.Return<IReadOnlyList<PackageManifest>>([]);
+
+        public IObservable<IReadOnlyList<PackageFile>> FetchPackageFiles(PackageManifest package, string gitRef) =>
+            Observable.Throw<IReadOnlyList<PackageFile>>(new InvalidOperationException("this source hands out no files"));
     }
 
     private sealed class RefusesOneDelete : INodeValidator

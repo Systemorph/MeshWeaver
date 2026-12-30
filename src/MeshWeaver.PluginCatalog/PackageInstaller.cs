@@ -4660,7 +4660,7 @@ public static class PackageInstaller
                 .Select(released => stored.Except(released)))
             .SelectMany(stillMarked => LeftoverTypes(meshService, persistence, shipped, manifest, options, logger)
                 .SelectMany(leftover => PruneRemovedNodes(
-                    hub, meshService, persistence, known.Union(leftover), manifest.Id, options, logger))
+                    hub, meshService, persistence, known.Union(leftover ?? []), manifest.Id, options, logger))
                 .Select(removal => removal with
                 {
                     Pending = removal.Pending.Union(stillMarked),
@@ -4673,15 +4673,16 @@ public static class PackageInstaller
     /// dropped before the record kept <see cref="PackageManifest.PendingRemovals"/>, so no list names them
     /// (MeshWeaver#10356). Only a type that once took a delivered build counts, because a type somebody
     /// wrote here never did. A partition that several packages install into is left alone: the type may be
-    /// another one's. A read without an answer finds nothing, and the next update looks again.
+    /// another one's. A read without an answer is null: nothing is known, and the next update looks again.
     /// </summary>
-    private static IObservable<ImmutableHashSet<string>> LeftoverTypes(
+    private static IObservable<ImmutableHashSet<string>?> LeftoverTypes(
         IMeshService? meshService, IStorageAdapter persistence, IReadOnlySet<string> shipped,
-        PackageManifest manifest, JsonSerializerOptions options, ILogger? logger)
+        PackageManifest manifest, JsonSerializerOptions options, ILogger? logger,
+        DateTimeOffset? createdBefore = null)
     {
         var none = ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
         if (meshService is null)
-            return Observable.Return(none);
+            return Observable.Return<ImmutableHashSet<string>?>(none);
         var partition = manifest.TargetPartition ?? manifest.Id;
         // A path that differs only in case counts as shipped: when in doubt, the type stays.
         var shippedPaths = shipped.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
@@ -4714,6 +4715,9 @@ public static class PackageInstaller
                             .OfType<MeshNode>()
                             .Where(node => node.ContentAs<NodeTypeDefinition>(options, logger) is { } definition
                                 && NodeTypeCompilationHelpers.IsModuleContent(definition, offeredByBundle: false))
+                            // A row without a creation time says nothing about its age.
+                            .Where(node => createdBefore is not { } bound
+                                || node.CreatedDate != default && node.CreatedDate < bound)
                             .Select(node => node.Path)
                             .ToList()
                             .Select(paths => none.Union(paths))))
@@ -4724,10 +4728,58 @@ public static class PackageInstaller
                         "[PackageInstaller] {Id}: {Count} type(s) came with an earlier version and are not shipped any more: {Types}.",
                         manifest.Id, leftover.Count, string.Join(", ", leftover.Order(StringComparer.Ordinal)));
             })
-            .Catch<ImmutableHashSet<string>, Exception>(ex =>
+            .Select(leftover => (ImmutableHashSet<string>?)leftover)
+            // A list that ends without an answer is no answer either.
+            .DefaultIfEmpty(null)
+            .Catch<ImmutableHashSet<string>?, Exception>(ex =>
             {
                 logger?.LogWarning(ex, "Whether {Partition} holds types {Id} no longer ships could not be read.", partition, manifest.Id);
-                return Observable.Return(none);
+                return Observable.Return<ImmutableHashSet<string>?>(null);
+            });
+    }
+
+    /// <summary>
+    /// The search for <see cref="LeftoverTypes"/> for a package that is at the version its source serves, so
+    /// that no update runs it (MeshWeaver#10356). It treats a type exactly as an update to that same version
+    /// would: removed, or kept, marked and listed while it has instances.
+    ///
+    /// <para>Only a type that is older than the install itself is considered. A newer one may belong to an
+    /// install that has not written its record yet, on this process or on another one.</para>
+    /// </summary>
+    /// <param name="hub">The mesh hub.</param>
+    /// <param name="record">The package's install record. Its file list says what the package ships.</param>
+    /// <param name="logger">Diagnostics.</param>
+    /// <returns>Whether the question was answered. Never faults.</returns>
+    internal static IObservable<bool> RemoveLeftoverTypes(IMessageHub hub, PackageManifest record, ILogger? logger)
+    {
+        // Only a node repo's file list names its nodes one by one.
+        if (record is not { Kind: PackageKind.NodeRepo, InstalledFiles.Count: > 0, InstalledAtUtc: { } installedAt }
+            || hub.ServiceProvider.GetService<IStorageAdapter>() is not { } persistence
+            || hub.ServiceProvider.GetService<IMeshService>() is not { } meshService)
+            return Observable.Return(true);
+
+        var options = hub.JsonSerializerOptions;
+        var parsers = new FileFormatParserRegistry(options, hub.ServiceProvider.GetServices<IFileFormatParser>());
+        var shipped = record.InstalledFiles.Keys
+            .Select(f => NodePathForFile(f, parsers))
+            .OfType<string>()
+            .ToImmutableHashSet(StringComparer.Ordinal);
+        return LeftoverTypes(meshService, persistence, shipped, record, options, logger, installedAt)
+            .SelectMany(leftover => leftover is not { Count: > 0 }
+                ? Observable.Return(leftover is not null)
+                : PruneRemovedNodes(hub, meshService, persistence, leftover, record.Id, options, logger)
+                    .SelectMany(removal => hub.ServiceProvider.GetService<AccessService>()
+                        .RunAsSystem(() => hub.GetMeshNodeStream($"{InstalledPartition}/{record.Id}")
+                            .Update<PackageManifest>(current => current with
+                            {
+                                PendingRemovals = removal.AppliedTo(current.PendingRemovals),
+                            }))
+                        .Take(1)
+                        .Select(_ => true)))
+            .Catch<bool, Exception>(ex =>
+            {
+                logger?.LogWarning(ex, "Removing the types {Id} no longer ships failed; the next pass asks again.", record.Id);
+                return Observable.Return(false);
             });
     }
 
