@@ -114,6 +114,16 @@ has instances:
   removed, or held and marked while they have instances. A type written on this mesh never took a delivered build and
   is not touched, nor is anything in a partition that more than one package installs into. Pinned by
   `ADroppedTypeStaysListedUntilItIsGoneTest`.
+- **A file this process cannot read still counts as shipped** (2026-12-30, #10356). Which files become nodes depends on
+  the parsers a process has. The search for leftovers therefore also looks at the files that become no node here: a
+  type stays when such a file has its name (`Old.x`, `Old/index.x`), and one log line names the file.
+- **A package without a newer version is searched too** (2026-12-30, #10356). No update comes for it, so its leftovers
+  stayed, and every start on a new platform build reported them as types without a bundle. Now the first
+  reconcile of a process that finds the package at the version its source serves runs the same search once. It treats a type
+  as an update to that version would. It runs only where an unattended update could: the policy is automatic, the source is the
+  one the package came from, and no sync source writes the partition. A type younger than the install is left alone,
+  because it may belong to an install that has not written its record yet. An incomplete list removes nothing, and the
+  next reconcile asks again.
 - **A stamped type is not parked for a missing bundle.** Where the mesh may not compile it (a partition that
   tracks no source, `Modules:RequirePrebuilt`), no bundle will ever name it again. It keeps the build it has.
   Without one the record is `Error` with a text that says the package no longer ships it, with no park, no
