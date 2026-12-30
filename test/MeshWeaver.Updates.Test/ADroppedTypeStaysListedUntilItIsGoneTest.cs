@@ -428,6 +428,58 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
         (await Stored(OldType)).Should().BeNull("this time the list was whole and names no other package");
     }
 
+    /// <summary>
+    /// A file in a format this process has no parser for becomes no node here, but its name says which node it may
+    /// hold. That type is not a leftover. Files that hold no type do not stop the search for the others.
+    /// </summary>
+    [Theory]
+    [InlineData("Old.future", false)]
+    [InlineData("Old.future", true)]
+    [InlineData("old/index.future", false)]
+    [InlineData("Old", false)]
+    public async Task ATypeThatAnUnreadableFileMayHold_Stays_AndTheOthersGo(string file, bool byAnUpdate)
+    {
+        PackageFile[] more = [new($"{package}/{file}", "in a format of its own"), new($"{package}/logo.png", "a picture"), new($"{package}/LICENSE", "a text")];
+        await Install("v1", withOldType: false, more);
+        await LeaveBehind(delivered: true);
+        await LeaveBehind(delivered: true, $"{package}/Older");
+        await TheInstallIsLaterThanTheType();
+
+        if (byAnUpdate)
+        {
+            await Run(PackageInstaller.InstallNodeRepoDelta(Mesh, Manifest("v2"), Lock("v2", [.. Files(false), .. more]), [], [], "v2"));
+            await Install("v3", withOldType: false, more);
+        }
+        else
+            await Start("v1");
+        (await Stored(OldType)).Should().NotBeNull("the package may still ship it in that file");
+        (await StoredMark()).Should().BeNull();
+        (await Stored($"{package}/Older")).Should().BeNull("no file of the package can hold it");
+    }
+
+    /// <summary>The same for a type that is already listed for removal: it stays, and stays listed.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AListedTypeThatAnUnreadableFileMayHold_IsNotRemoved(bool incremental)
+    {
+        await Install("v1", withOldType: true);
+        var instance = await CreateInstance();
+        await Update("v2", incremental, dropped: [OldType]);
+        (await Listed()).Should().Contain(OldType, "the premise: kept for its instance");
+        await DeleteInstance(instance);
+
+        PackageFile unreadable = new($"{package}/Old.future", "in a format of its own");
+        await (incremental
+            ? Run(PackageInstaller.InstallNodeRepoDelta(Mesh, Manifest("v3"), Lock("v3", [.. Files(false), unreadable]), [], [], "v3"))
+            : Install("v3", withOldType: false, unreadable));
+        (await Stored(OldType)).Should().NotBeNull("the package may ship it again in that file");
+        (await Listed()).Should().Contain(OldType);
+
+        await Update("v4", incremental, dropped: []);
+        (await Stored(OldType)).Should().BeNull("no file of the package can hold it any more");
+    }
+
     // What a starting portal does with an installed package: the repair pass over the install records, then the
     // reconcile against what the source serves.
     private async Task Start(string served)
@@ -453,8 +505,8 @@ public class ADroppedTypeStaysListedUntilItIsGoneTest(ITestOutputHelper output) 
             .Should().Within(TestTimeouts.Convergence).Emit("the record is written", cancellationToken: TestContext.Current.CancellationToken);
     }
 
-    private Task LeaveBehind(bool delivered) =>
-        CreateAsSystem(MeshNode.FromPath(OldType) with
+    private Task LeaveBehind(bool delivered, string? path = null) =>
+        CreateAsSystem(MeshNode.FromPath(path ?? OldType) with
         {
             Name = "Old",
             NodeType = MeshNode.NodeTypePath,

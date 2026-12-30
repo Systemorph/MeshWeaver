@@ -114,6 +114,9 @@ has instances:
   removed, or held and marked while they have instances. A type written on this mesh never took a delivered build and
   is not touched, nor is anything in a partition that more than one package installs into. Pinned by
   `ADroppedTypeStaysListedUntilItIsGoneTest`.
+- **A file this process cannot read still counts as shipped** (2026-12-30, #10356). Which files become nodes depends on
+  the parsers a process has. The search for leftovers therefore also looks at the files that become no node here: a
+  type stays when such a file has its name (`Old.x`, `Old/index.x`), and one log line names the file.
 - **A package without a newer version is searched too** (2026-12-30, #10356). No update comes for it, so its leftovers
   stayed, and every start on a new platform build reported them as types without a bundle. Now the first
   reconcile of a process that finds the package at the version its source serves runs the same search once. It treats a type

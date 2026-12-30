@@ -4590,6 +4590,7 @@ public static class PackageInstaller
                     .Select(f => NodePathForFile(f, parsers)).OfType<string>());
                 return RetireDroppedNodes(
                         hub, meshService, persistence, previous, removedNodePaths, shipped,
+                        FilesWithoutNodePath(moduleManifest.Files.Keys, parsers),
                         manifest, options, logger)
                     .Do(removal =>
                     {
@@ -4647,23 +4648,26 @@ public static class PackageInstaller
     /// </summary>
     private static IObservable<RemovalOutcome> RetireDroppedNodes(
         IMessageHub hub, IMeshService? meshService, IStorageAdapter persistence, PackageManifest? record,
-        IEnumerable<string> dropped, IReadOnlySet<string> shipped, PackageManifest manifest,
-        JsonSerializerOptions options, ILogger? logger)
+        IEnumerable<string> dropped, IReadOnlySet<string> shipped, ImmutableList<string> withoutNodePath,
+        PackageManifest manifest, JsonSerializerOptions options, ILogger? logger)
     {
         var pending = record?.PendingRemovals ?? [];
-        var known = dropped.Concat(pending.Where(path => !shipped.Contains(path)))
+        // Listed for removal, but the package may ship it again in a file this process cannot read: it stays listed.
+        var undecided = pending.Where(path => !shipped.Contains(path) && withoutNodePath.Any(file => MayHold(file, path)))
+            .ToImmutableSortedSet(StringComparer.Ordinal);
+        var known = dropped.Concat(pending.Where(path => !shipped.Contains(path) && !undecided.Contains(path)))
             .ToImmutableHashSet(StringComparer.Ordinal);
         var shippedAgain = pending.Where(shipped.Contains).ToImmutableSortedSet(StringComparer.Ordinal);
         // A row that is not there carries no mark (a closed type set withholds it).
         return StillStored(persistence, shippedAgain, logger)
             .SelectMany(stored => NodeTypeInstanceProbe.Release(hub, stored, logger)
                 .Select(released => stored.Except(released)))
-            .SelectMany(stillMarked => LeftoverTypes(meshService, persistence, shipped, manifest, options, logger)
+            .SelectMany(stillMarked => LeftoverTypes(meshService, persistence, shipped, withoutNodePath, manifest, options, logger)
                 .SelectMany(leftover => PruneRemovedNodes(
-                    hub, meshService, persistence, known.Union(leftover ?? []), manifest.Id, options, logger))
+                    hub, meshService, persistence, known.Union(leftover ?? []).Except(undecided), manifest.Id, options, logger))
                 .Select(removal => removal with
                 {
-                    Pending = removal.Pending.Union(stillMarked),
+                    Pending = removal.Pending.Union(stillMarked).Union(undecided),
                     Settled = removal.Settled.Union(shippedAgain.Except(stillMarked)),
                 }));
     }
@@ -4677,7 +4681,7 @@ public static class PackageInstaller
     /// </summary>
     private static IObservable<ImmutableHashSet<string>?> LeftoverTypes(
         IMeshService? meshService, IStorageAdapter persistence, IReadOnlySet<string> shipped,
-        PackageManifest manifest, JsonSerializerOptions options, ILogger? logger,
+        ImmutableList<string> withoutNodePath, PackageManifest manifest, JsonSerializerOptions options, ILogger? logger,
         DateTimeOffset? createdBefore = null)
     {
         var none = ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
@@ -4686,6 +4690,18 @@ public static class PackageInstaller
         var partition = manifest.TargetPartition ?? manifest.Id;
         // A path that differs only in case counts as shipped: when in doubt, the type stays.
         var shippedPaths = shipped.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+
+        bool HasNoFile(string path)
+        {
+            if (shippedPaths.Contains(path))
+                return false;
+            if (withoutNodePath.FirstOrDefault(file => MayHold(file, path)) is not { } file)
+                return true;
+            logger?.LogInformation(
+                "[PackageInstaller] {Id}: type {Type} stays. The package ships {File}, which this process cannot read as a node but which may hold it.",
+                manifest.Id, path, file);
+            return false;
+        }
 
         // The first change is the whole result, unless it has a gap. A package missing from such a list would
         // make a shared partition look like this package's own.
@@ -4702,7 +4718,7 @@ public static class PackageInstaller
 
         return Listed($"namespace:{partition} scope:descendants nodeType:{MeshNode.NodeTypePath}")
             .Select(types => types.Select(t => t.Path)
-                .Where(path => path.StartsWith(partition + "/", StringComparison.Ordinal) && !shippedPaths.Contains(path))
+                .Where(path => path.StartsWith(partition + "/", StringComparison.Ordinal) && HasNoFile(path))
                 .ToImmutableList())
             .SelectMany(unshipped => unshipped.IsEmpty
                 ? Observable.Return(none)
@@ -4738,6 +4754,26 @@ public static class PackageInstaller
             });
     }
 
+    // The package's files that become no node here. Most never do (a picture, a script). But one may be in a format
+    // whose parser this process does not have, and then it is a node the package ships.
+    private static ImmutableList<string> FilesWithoutNodePath(IEnumerable<string> files, FileFormatParserRegistry parsers) =>
+        [.. files.Where(file => NodePathForFile(file, parsers) is null)];
+
+    /// <summary>
+    /// Whether a file in a format nobody here knows may hold the node at <paramref name="path"/>. The file's NAME
+    /// says where its node goes, whatever the format, so no list of formats is needed: <c>A/B.x</c>,
+    /// <c>A/B/index.x</c> and <c>A/B</c> may all hold <c>A/B</c>.
+    /// </summary>
+    private static bool MayHold(string file, string path)
+    {
+        var name = file.Replace('\\', '/').Trim('/');
+        return name.StartsWith(path, StringComparison.OrdinalIgnoreCase)
+            && (name.Length == path.Length
+                || name[path.Length] == '.'
+                || name[path.Length..].StartsWith("/index.", StringComparison.OrdinalIgnoreCase)
+                || name[path.Length..].Equals("/index", StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>
     /// The search for <see cref="LeftoverTypes"/> for a package that is at the version its source serves, so
     /// that no update runs it (MeshWeaver#10356). It treats a type exactly as an update to that same version
@@ -4764,7 +4800,9 @@ public static class PackageInstaller
             .Select(f => NodePathForFile(f, parsers))
             .OfType<string>()
             .ToImmutableHashSet(StringComparer.Ordinal);
-        return LeftoverTypes(meshService, persistence, shipped, record, options, logger, installedAt)
+        return LeftoverTypes(
+                meshService, persistence, shipped, FilesWithoutNodePath(record.InstalledFiles.Keys, parsers),
+                record, options, logger, installedAt)
             .SelectMany(leftover => leftover is not { Count: > 0 }
                 ? Observable.Return(leftover is not null)
                 : PruneRemovedNodes(hub, meshService, persistence, leftover, record.Id, options, logger)
@@ -5054,6 +5092,7 @@ public static class PackageInstaller
                         .Select(f => NodePathForFile(f, parsers))
                         .OfType<string>()
                         .ToImmutableHashSet(StringComparer.Ordinal),
+                    FilesWithoutNodePath(newManifest.Files.Keys, parsers),
                     manifest, options, logger));
 
         // 🚨 The declared access is re-asserted BEFORE the delta's writes, not after them (#1758).
