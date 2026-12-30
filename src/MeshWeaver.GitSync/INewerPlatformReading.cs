@@ -21,4 +21,8 @@ public interface INewerPlatformReading
     /// </summary>
     /// <param name="hub">The hub the import runs on — the reading routes from it.</param>
     IObservable<string?> NewerPlatform(IMessageHub hub);
+
+    /// <summary>The platform version this instance runs, which every floor is compared with; null when
+    /// unknown.</summary>
+    string? RunningPlatform => MeshWeaver.Hosting.PrebuiltAdoptionPolicy.RunningPlatformVersion;
 }

@@ -35,6 +35,8 @@ public static class IoPoolServiceCollectionExtensions
                           ?? new MeshWeaver.Mesh.Services.MeshOperationOptions();
             return new CreateWriteAdmission(options.CreateWritesInFlightPerPartition, options.CreateWritesInFlightPerSubtree);
         });
+        // The copies whose not yet started creates are taken back when the copy gives up (#10467).
+        services.TryAddSingleton<CopyCreateRegistry>();
         // The drainable-subscribe scheduler for layout-area renders. Lets LayoutAreaHost (which sits
         // BELOW this assembly and cannot reference IoPoolRegistry) route its render subscribes through
         // the drainable Layout pool via the IPooledSubscribeScheduler abstraction, so teardown's
