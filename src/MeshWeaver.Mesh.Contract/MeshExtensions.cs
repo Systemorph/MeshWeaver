@@ -936,12 +936,27 @@ public static class MeshExtensions
 
         public void Settled(string path) => outstanding.TryRemove(path, out _);
 
+        // HOW FAR the target writes got (MeshWeaver#10467): the paths still outstanding, cut at ten, could
+        // not tell a copy that was writing steadily but too slowly from one that a single leg had stopped.
+        private int planned;
+        private ImmutableList<TimeSpan> landed = [];
+
+        /// <summary>How many target writes the operation makes in all.</summary>
+        public void Planned(int count) => System.Threading.Volatile.Write(ref planned, count);
+
+        /// <summary>One target write was answered as written, now.</summary>
+        public void Landed()
+        {
+            var at = clock.Elapsed;
+            ImmutableInterlocked.Update(ref landed, list => list.Add(at));
+        }
+
         private string Describe()
         {
             var current = System.Threading.Volatile.Read(ref stage);
             return outstanding.IsEmpty
                 ? current
-                : $"{current} (outstanding: {string.Join(", ", outstanding.Keys.OrderBy(k => k, StringComparer.Ordinal).Take(10))})";
+                : $"{current} ({DescribeWrites(System.Threading.Volatile.Read(ref planned), System.Threading.Volatile.Read(ref landed), [.. outstanding.Keys])})";
         }
 
         public IObservable<T> StalledVerdict<T>() => Observable.Defer(() =>
@@ -950,6 +965,27 @@ public static class MeshExtensions
             reportTimeout(new TimeoutTerminal(TimeoutTerminalKinds.LifecycleStalled, subject, stalled.Message));
             return Observable.Throw<T>(stalled);
         });
+    }
+
+    /// <summary>
+    /// How far a copy's target writes had got when its deadline fired: how many of how many were written,
+    /// when the first and the last of them were, and which are still outstanding (the first ten by name).
+    /// </summary>
+    /// <param name="planned">How many writes the copy makes in all; 0 when it is not known yet.</param>
+    /// <param name="landed">When each write was answered as written, counted from the request.</param>
+    /// <param name="outstanding">The target paths whose write has not been answered.</param>
+    /// <returns>The sentence part the stalled verdict puts in parentheses behind its stage.</returns>
+    internal static string DescribeWrites(int planned, IReadOnlyCollection<TimeSpan> landed, IReadOnlyCollection<string> outstanding)
+    {
+        const int named = 10;
+        var progress = planned <= 0
+            ? ""
+            : landed.Count == 0
+                ? $"0 of {planned} written; "
+                : FormattableString.Invariant(
+                    $"{landed.Count} of {planned} written, the first at {landed.Min().TotalSeconds:0.0}s and the last at {landed.Max().TotalSeconds:0.0}s; ");
+        var more = outstanding.Count > named ? $" and {outstanding.Count - named} more" : "";
+        return $"{progress}outstanding: {string.Join(", ", outstanding.Order(StringComparer.Ordinal).Take(named))}{more}";
     }
 
     /// <summary>
@@ -11818,7 +11854,11 @@ public static class MeshExtensions
                         ? AlreadyRelocated(stored, retargeted.Path, ex)
                         : Observable.Throw<MeshNode>(ex))
                     : created)
-                .Do(_ => ImmutableInterlocked.Update(ref written, w => w.Add(retargeted.Path)));
+                .Do(_ =>
+                {
+                    ImmutableInterlocked.Update(ref written, w => w.Add(retargeted.Path));
+                    copyProgress.Landed();
+                });
             // Which TARGET creates are still outstanding is what a stalled verdict has to name.
             return Observable.Defer(() =>
             {
@@ -12225,6 +12265,7 @@ public static class MeshExtensions
                         var descCount = toCopy.Count(n =>
                             string.Equals(n.MainNode, n.Path, StringComparison.Ordinal));
                         var satCount = toCopy.Count - descCount;
+                        copyProgress.Planned(toCopy.Count + 1);
 
                         // 🚨 The refusal (#3272). A MOVE deletes the source, so a copy that carries
                         // less than everything storage holds is silent data loss the moment the
