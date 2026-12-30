@@ -119,7 +119,8 @@ no address.
 | Reason in the warning | What to look at |
 |---|---|
 | a member did not answer in time or was not reachable | a process that hangs or is cut off but still counts as a member |
-| a member answered with an error | a process that still runs a build without the question; the Debug line has the error |
+| a member runs a build without the question, or has not published its build yet | a rollout that has not finished; that member is not asked (#10454) |
+| a member answered with an error | the Debug line has the error |
 | a process was still joining, or the membership changed | a process that keeps restarting |
 | the membership table could not be read | the clustering store |
 | two processes host it | the separate warning that names both |

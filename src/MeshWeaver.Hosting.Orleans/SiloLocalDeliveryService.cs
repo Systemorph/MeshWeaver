@@ -3,6 +3,7 @@ using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Orleans.Metadata;
 using Orleans.Runtime;
 using Orleans.Runtime.Services;
 
@@ -96,8 +97,27 @@ internal sealed class SiloLocalDeliveryService : GrainService, ISiloLocalDeliver
 internal sealed class SiloLocalDeliveryClient(IServiceProvider serviceProvider)
     : GrainServiceClient<ISiloLocalDeliveryService>(serviceProvider)
 {
+    private readonly IClusterManifestProvider manifests = serviceProvider.GetRequiredService<IClusterManifestProvider>();
+    private readonly GrainInterfaceType grainInterface = serviceProvider.GetRequiredService<GrainInterfaceTypeResolver>()
+        .GetGrainInterfaceType(typeof(ISiloLocalDeliveryService));
+
     /// <summary>The carrier on <paramref name="silo"/>, addressed directly — no directory, no placement.</summary>
     /// <param name="silo">The silo to address.</param>
     /// <returns>A reference to that silo's service.</returns>
     public ISiloLocalDeliveryService On(SiloAddress silo) => GetGrainService(silo);
+
+    /// <summary>
+    /// The carrier on <paramref name="silo"/>, or null when that silo's build did not publish
+    /// <paramref name="method"/>: it could not decode the call, so nothing is sent to it (#10454).
+    /// </summary>
+    /// <param name="silo">The silo to address.</param>
+    /// <param name="method">The name of the method that is going to be called.</param>
+    /// <returns>A reference to that silo's service, or null.</returns>
+    public ISiloLocalDeliveryService? OnIfItHas(SiloAddress silo, string method) =>
+        PublishesMethodsAttribute.Has(
+            manifests.Current, silo, grainInterface,
+            typeof(ISiloLocalDeliveryService).GetMethod(method)
+            ?? throw new ArgumentException($"{nameof(ISiloLocalDeliveryService)} has no method {method}.", nameof(method)))
+            ? On(silo)
+            : null;
 }

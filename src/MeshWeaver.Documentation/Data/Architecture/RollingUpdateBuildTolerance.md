@@ -105,6 +105,28 @@ System.TypeLoadException: Unable to resolve type alias "("inv",[Orleans.Runtime.
 
 Removing the production line makes the clean case fail with one rejection; restoring it makes it pass.
 
+### Our own grain interfaces keep the same rule (#10454)
+
+#10443 added `HostedAmong` and `ReassertClaims` to `ISiloLocalDeliveryService` and called them at once. In
+the first roll across that change, routers of the new build asked replicas of the old one, and each question
+was logged there at Error as `Unable to resolve type alias`.
+
+**What it cost.** Only the question. Orleans (10.4.2) reads the header and the body of a message separately:
+`MessageSerializer.TryRead` moves past the whole frame in a `finally`, and
+`Connection.HandleReceiveMessageFailure` answers a request whose body it cannot decode with an error and
+goes on to the next frame. The connection stays open. Only an undecodable header or an invalid frame closes
+it. The audit counted the error as "undecided", which leaves a refusal transient, as before #10443.
+
+**The rule for a new method.** Mark the interface with `[PublishesMethods]`. Each silo then names the
+methods of its build in its cluster manifest, and the caller sends only to a silo that names the method
+(`SiloLocalDeliveryClient.OnIfItHas`). A silo that names nothing (an older build, or a manifest that has not
+arrived) is not called, so the caller needs an answer for that case. A changed parameter list is a new
+method. Shipping the receiver one release before the sender remains the alternative.
+
+**The tests.** `WireSurfaceLedgerTest` fails when a grain method or a serialized type is added without that
+decision. `AMemberOfThePreviousBuildIsNotAskedTest` runs the refused-address question against a silo without
+the two methods, and shows that an undecodable request fails alone.
+
 ## A `Compatible` bundle declined on its fingerprint is usually a bundle that lags the source
 
 A decline line that says `Compatible` reads like a contradiction: the versions agree, yet the

@@ -199,7 +199,8 @@ public class CrossGenerationManifestExchangeTest(ITestOutputHelper output)
                                     ? AliasesThePreviousGenerationLacks.Add(LegacySiloManifestAlias)
                                     : AliasesThePreviousGenerationLacks;
                                 services.PostConfigure<TypeManifestOptions>(o =>
-                                    StripInvokables(o, StripAliases(o.CompoundTypeAliases, stripped)));
+                                    PreviousGeneration.Strip(o, alias => stripped.Contains(alias), stripped.Length,
+                                        "IClusterManifestSystemTarget", "ISiloManifestSystemTarget"));
                                 // The previous generation retrieves manifests directly — 10.3.1 had no other path.
                                 services.PostConfigure<ClusterManifestOptions>(o => o.EnableContentAddressedRetrieval = false);
                                 services.AddSingleton<ILoggerProvider>(cluster.capture);
@@ -234,90 +235,5 @@ public class CrossGenerationManifestExchangeTest(ITestOutputHelper output)
         }
 
         public void Dispose() => OrleansClusterDisposal.DisposeInBackground(host);
-
-        /// <summary>
-        /// Removes the given method aliases under <c>("inv", GrainReference, IClusterManifestSystemTarget|ISiloManifestSystemTarget)</c>
-        /// — the receive side of the previous generation. Asserts each one was present: a strip that matched
-        /// nothing would leave the "previous" silo current and every case vacuous.
-        /// </summary>
-        private static ImmutableHashSet<Type> StripAliases(CompoundTypeAliasTree root, IReadOnlyCollection<string> aliases)
-        {
-            var children = typeof(CompoundTypeAliasTree).GetField("_children", BindingFlags.Instance | BindingFlags.NonPublic)
-                ?? throw new InvalidOperationException("CompoundTypeAliasTree._children not found — the Orleans layout changed; re-derive the skew model.");
-            Dictionary<object, CompoundTypeAliasTree> Of(CompoundTypeAliasTree node) =>
-                (Dictionary<object, CompoundTypeAliasTree>?)children.GetValue(node)
-                ?? throw new InvalidOperationException($"alias tree node '{node.Key}' has no children");
-
-            var grainReference = Of(Of(root)["inv"])[typeof(GrainReference)];
-            var targets = Of(grainReference)
-                .Where(kv => kv.Key is Type t && t.Name is "IClusterManifestSystemTarget" or "ISiloManifestSystemTarget")
-                .Select(kv => Of(kv.Value))
-                .ToArray();
-            targets.Should().HaveCount(2, "both manifest system targets must be in the alias tree for the skew to be modelled");
-            var invokables = ImmutableHashSet<Type>.Empty;
-            foreach (var alias in aliases)
-            {
-                var holders = targets.Where(t => t.ContainsKey(alias)).ToArray();
-                holders.Should().HaveCount(1, $"alias {alias} must exist exactly once to be stripped");
-                invokables = invokables.Add(holders[0][alias].Value
-                    ?? throw new InvalidOperationException($"alias {alias} names no invokable type"));
-                holders[0].Remove(alias);
-            }
-            return invokables;
-        }
-
-        /// <summary>
-        /// Removes every codec, copier and activator of the stripped invokables — the previous generation
-        /// never compiled them. (Leaving them registered with no alias makes the serializer refuse to start:
-        /// it formats every registered type at construction.)
-        /// </summary>
-        private static void StripInvokables(TypeManifestOptions options, IReadOnlySet<Type> invokables)
-        {
-            bool Serves(Type registered) => registered.GetInterfaces()
-                .Any(i => i.IsGenericType && i.GetGenericArguments().Any(invokables.Contains));
-            var removed = 0;
-            foreach (var set in new[] { options.Serializers, options.FieldCodecs, options.Copiers, options.Activators, options.Converters })
-                removed += set.RemoveWhere(Serves);
-            removed.Should().BeGreaterThanOrEqualTo(invokables.Count,
-                "each stripped invokable has at least a codec — removing none means the skew was not applied");
-        }
-    }
-
-    /// <summary>
-    /// Captures one log category at or above a level on the silo it is registered with — the
-    /// <c>Orleans.Runtime.Messaging.Connection</c> errors on the previous generation (the incident's log
-    /// site) and the <c>ClusterManifestProvider</c> fetch-failure warnings on the current one. An instance
-    /// owned by its cluster, never static.
-    /// </summary>
-    private sealed class LogCapture(string category, LogLevel minimum) : ILoggerProvider
-    {
-        private readonly ConcurrentQueue<string> lines = new();
-        private readonly System.Reactive.Subjects.ReplaySubject<string> stream = new();
-
-        public IReadOnlyCollection<string> Lines => lines.ToArray();
-        public IObservable<string> Stream => stream.AsObservable();
-
-        public ILogger CreateLogger(string categoryName) =>
-            categoryName == category ? new Logger(this, minimum) : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
-
-        public void Dispose() { }
-
-        private void Add(string line)
-        {
-            lines.Enqueue(line);
-            stream.OnNext(line);
-        }
-
-        private sealed class Logger(LogCapture owner, LogLevel minimum) : ILogger
-        {
-            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-            public bool IsEnabled(LogLevel logLevel) => logLevel >= minimum;
-
-            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-            {
-                if (logLevel >= minimum)
-                    owner.Add($"{formatter(state, exception)} | {exception?.GetType().Name}: {exception?.Message}");
-            }
-        }
     }
 }
