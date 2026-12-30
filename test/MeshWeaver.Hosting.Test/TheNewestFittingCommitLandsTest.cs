@@ -43,7 +43,8 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
     private readonly RecordingRepoClient repoClient = new();
     private readonly FakeNewerPlatform newer = new();
 
-    private static string UserId => TestUsers.Admin.ObjectId!;
+    private static string UserId => TestUsers.Admin.ObjectId
+        ?? throw new InvalidOperationException("The test admin has no id.");
 
     private string Space = "";
     private string TypePath => $"{Space}/Widget";
@@ -85,7 +86,7 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         config.LastAttemptedCommitSha.Should().Be(CommitC);
         config.LastSyncOutcome.Should().Be(GitHubSyncService.DeclinedOutcome);
         config.LastAttemptDeclinedUnder.Should().NotBeNullOrEmpty("the triggers skip C until its condition changes");
-        config.ModuleVersions!["Floor"].Should().Be(TreeVersionOf(Stamped(CodeB)), "the Space holds B's tree");
+        config.ModuleVersions.Should().NotBeNull().And.Contain("Floor", TreeVersionOf(Stamped(CodeB)), "the Space holds B's tree");
 
         // Once nothing holds the newest commit any more, it lands as before.
         newer.Set(null);
@@ -108,6 +109,47 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         (await SourceText(ct)).Should().Contain(CodeB);
         (await Config(ct)).LastSyncCommitSha.Should().Be(CommitB);
+    }
+
+    /// <summary>A commit that cannot be judged is passed over: it hides no older one that fits.</summary>
+    [Fact(Timeout = 300_000)]
+    public async Task ACommitThatCannotBeJudged_IsPassedOver()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await LandedAtA(ct);
+        repoClient.Stage(CommitB, Stamped(CodeB));
+        repoClient.Stage(CommitC, [.. Stamped(CodeC).Where(f => f.Path != "index.json")]);
+        repoClient.Stage(CommitD, Unstamped(CodeD));
+
+        await Import(CommitD, ct);
+
+        (await SourceText(ct)).Should().Contain(CodeB, "C has no index.json, and B fits");
+        (await Config(ct)).LastSyncCommitSha.Should().Be(CommitB);
+    }
+
+    /// <summary>GitHub not answering says nothing about a commit: nothing older is taken in its place, and
+    /// the next pass searches again.</summary>
+    [Fact(Timeout = 300_000)]
+    public async Task WhenGitHubDoesNotAnswer_NothingLands_AndTheNextPassSearchesAgain()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await LandedAtA(ct);
+        repoClient.Stage(CommitB, Stamped(CodeB));
+        repoClient.Stage(CommitC, Stamped(CodeC));
+        repoClient.Stage(CommitD, Unstamped(CodeD));
+        repoClient.NotAnswering = CommitC;
+
+        await Import(CommitD, ct);
+
+        (await SourceText(ct)).Should().Contain(CodeA, "C may fit, so B is not taken in its place");
+        var config = await Config(ct);
+        config.LastSyncCommitSha.Should().Be(CommitA);
+        config.LastAttemptDeclinedUnder.Should().BeNull("no trigger may skip D as settled");
+
+        repoClient.NotAnswering = null;
+        await Import(CommitD, ct);
+        (await SourceTextWhen(t => t.Contains(CodeC), ct)).Should().Contain(CodeC);
+        (await Config(ct)).LastSyncCommitSha.Should().Be(CommitC);
     }
 
     /// <summary>🚨 Never backwards: a Space that already holds a newer commit keeps it, although an older
@@ -144,7 +186,8 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         await Mesh.GetWorkspace().GetMeshNodeStream(GitHubSyncService.ConfigPath(Space))
             .Update(node => node with
             {
-                Content = node.ContentAs<GitHubSyncConfig>(Mesh.JsonSerializerOptions)! with
+                Content = (node.ContentAs<GitHubSyncConfig>(Mesh.JsonSerializerOptions)
+                           ?? throw new InvalidOperationException("The sync config is not readable.")) with
                 {
                     LastWriteCommitSha = CommitC,
                 },
@@ -201,14 +244,16 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         => Tree(code, "stamped-for-other-content", floor, module);
 
     private static string TreeVersionOf(IReadOnlyList<RepoFile> tree)
-        => ModuleSyncDecision.Read(tree).Single().EffectiveVersion!;
+        => ModuleSyncDecision.Read(tree).Single().EffectiveVersion
+           ?? throw new InvalidOperationException("The staged tree states no version.");
 
     private static string StampOf(string code, string floor, string? module)
         => ModuleFloorWitness.ContentHash(
             Tree(code, "unused", floor, module)
                 .Where(f => f.Path != ModuleFloorWitness.FileName)
                 .Select(f => (f.Path, Encoding.UTF8.GetBytes(f.Content))),
-            Manifest)!;
+            Manifest)
+           ?? throw new InvalidOperationException("The staged tree has no content hash.");
 
     private const string Manifest =
         """{"module":"Floor","moduleVersion":"0000000000000000","files":{"Floor/index.json":"recomputed"}}""";
@@ -258,8 +303,8 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
     private async Task<GitHubSyncConfig> ConfigWhenOrCurrent(Func<GitHubSyncConfig, bool> predicate, CancellationToken ct)
     {
         var configs = Mesh.GetWorkspace().GetMeshNodeStream(GitHubSyncService.ConfigPath(Space))
-            .Where(n => n is not null && n.ContentAs<GitHubSyncConfig>(Mesh.JsonSerializerOptions) is not null)
-            .Select(n => n!.ContentAs<GitHubSyncConfig>(Mesh.JsonSerializerOptions)!);
+            .Select(n => n?.ContentAs<GitHubSyncConfig>(Mesh.JsonSerializerOptions))
+            .OfType<GitHubSyncConfig>();
         return await configs.Where(predicate).FirstAsync()
             .Timeout(TestTimeouts.Convergence, configs.FirstAsync())
             .Timeout(TestTimeouts.CrossSilo)
@@ -271,8 +316,8 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
     private async Task<string> SourceTextWhen(Func<string, bool> predicate, CancellationToken ct)
         => await Mesh.GetWorkspace().GetMeshNodeStream(SourcePath)
             .Select(n => n?.ContentAs<CodeConfiguration>(Mesh.JsonSerializerOptions)?.Code)
-            .Where(code => code is { Length: > 0 } && predicate(code))
-            .Select(code => code!)
+            .OfType<string>()
+            .Where(code => code.Length > 0 && predicate(code))
             .FirstAsync()
             .Timeout(TestTimeouts.CrossSilo)
             .Await(ct);
@@ -299,6 +344,9 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
         /// <summary>The staged commits, oldest first: one straight line of history.</summary>
         private ImmutableList<string> history = [];
 
+        /// <summary>The commit whose files GitHub does not answer for now, or null.</summary>
+        public string? NotAnswering { get; set; }
+
         public void Stage(string commit, IReadOnlyList<RepoFile> files)
         {
             ImmutableInterlocked.Update(ref trees, map => map.SetItem(commit, files));
@@ -317,7 +365,12 @@ public class TheNewestFittingCommitLandsTest(ITestOutputHelper output) : Monolit
 
         public IObservable<string> GetFileText(
             string repositoryUrl, string filePath, string commitish, string accessToken)
-            => Observable.Return(trees[commitish].Single(f => f.Path == filePath).Content);
+            => commitish == NotAnswering
+                ? Observable.Throw<string>(new GitHubRateLimitExceededException(
+                    System.Net.HttpStatusCode.Forbidden, "API rate limit exceeded"))
+                : trees[commitish].SingleOrDefault(f => f.Path == filePath) is { } file
+                    ? Observable.Return(file.Content)
+                    : Observable.Throw<string>(new GitHubNotFoundException());
 
         public IObservable<RepoSnapshot> Fetch(
             string repositoryUrl, string commitish, string? subdirectory, string accessToken)

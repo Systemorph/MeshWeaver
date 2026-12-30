@@ -203,6 +203,9 @@ When rule 1 or 2b holds a Space that is one module, the same import now looks fo
   30. Those are the commits that stamp a floor.
 - **It fits** when its floor is stamped for exactly its sources and met by the running platform, and the
   rules above, read again for that commit, let it sync.
+- **A commit that cannot be judged** (its `index.json` is missing, say) is passed over with a warning. When
+  GitHub itself does not answer (rate limit, server error, no connection), the search stops, nothing
+  older is taken, and the next pass searches again.
 - 🚨 **Never backwards.** It must contain the commit this Space landed last and the commit an import last
   *began* to write (`LastWriteCommitSha`, stamped before the first write). The second one covers an import
   that failed part of the way, or whose process ended. Both are read again right before the import. A

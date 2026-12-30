@@ -682,8 +682,9 @@ public sealed class GitHubSyncService
                                 // either. When the declines are the ONLY thing keeping this verdict
                                 // from being final, the condition they wait for is recorded, and the
                                 // triggers skip this commit until it changes (or the repo moves).
-                                // …except when an older commit was imported instead and did not finish:
-                                // then the next pass has something to do.
+                                // …except when an older commit was imported instead and did not finish,
+                                // or the search for one got no answer: then the next pass has something
+                                // to do.
                                 attemptDeclinedUnder: FinalButForTheList(x.Result) && anyDeclined && x.Fitting.Settled
                                     ? ModuleSyncDecision.AttemptDeclineCondition(x.Modules)
                                     : null,
@@ -724,7 +725,8 @@ public sealed class GitHubSyncService
     /// <summary>What came of looking for an older commit that fits (<see cref="LandNewestFittingCommit"/>).</summary>
     /// <param name="CommitSha">The commit that was imported, or null when none was.</param>
     /// <param name="Result">Its import's result, or null when none ran to a result.</param>
-    /// <param name="Settled">False when an import began and did not finish, so a retry has something to do.</param>
+    /// <param name="Settled">False when an import began and did not finish, or GitHub did not answer the
+    /// search, so a retry has something to do.</param>
     private sealed record FittingCommit(string? CommitSha, StaticRepoImportResult? Result, bool Settled)
     {
         public static readonly FittingCommit None = new(null, null, true);
@@ -788,7 +790,10 @@ public sealed class GitHubSyncService
     /// imported something newer meanwhile. A package with a compiled module is left alone: the
     /// registry serves only the module's newest version, and its sources must not run ahead of it.</para>
     ///
-    /// <para>Never faults: when no commit can be shown to fit, the newest stays held as before.</para>
+    /// <para>Never faults: when no commit can be shown to fit, the newest stays held as before. A commit
+    /// that cannot be judged is passed over, so it never hides an older one that fits. When GitHub itself
+    /// did not answer (<see cref="MayAnswerLater"/>) the search stops instead, because a newer commit
+    /// may fit, and the next pass searches again.</para>
     /// </summary>
     private IObservable<FittingCommit> LandNewestFittingCommit(
         string spacePath, string? sourceId, string userId, GitHubSyncConfig config, string repoUrl,
@@ -799,15 +804,16 @@ public sealed class GitHubSyncService
             return Observable.Return(FittingCommit.None);
         var folder = config.Subdirectory?.Trim().Trim('/') is { Length: > 0 } sub ? sub + "/" : "";
         return NewestFittingCommit(repoUrl, folder, heldCommit, config, mustContain, token)
+            .Select(commit => (Commit: commit, Settled: true))
             .Catch((Exception ex) =>
             {
                 logger?.LogWarning(ex,
                     "[ModuleSync] {Space}: whether a commit older than {Held} fits this platform could not be read — "
                     + "it stays held", spacePath, Short(heldCommit));
-                return Observable.Return<string?>(null);
+                return Observable.Return<(string?, bool)>((null, !MayAnswerLater(ex)));
             })
-            .SelectMany(commit => commit is null
-                ? Observable.Return(FittingCommit.None)
+            .SelectMany(found => found.Commit is not { } commit
+                ? Observable.Return(FittingCommit.None with { Settled = found.Settled })
                 : ReadConfig(spacePath, sourceId).Take(1).SelectMany(now =>
                     now is null || !MustContain(now).SequenceEqual(mustContain)
                         ? Observable.Return(FittingCommit.None)
@@ -821,6 +827,16 @@ public sealed class GitHubSyncService
                                 return Observable.Return(new FittingCommit(commit, null, Settled: false));
                             })));
     }
+
+    /// <summary>Whether a read failed because GitHub did not answer it now (a rate limit, a server error, a
+    /// transport failure) — nothing about the commit that was read. Pure.</summary>
+    /// <param name="exception">The read's fault.</param>
+    internal static bool MayAnswerLater(Exception exception) => exception switch
+    {
+        GitHubRateLimitExceededException => true,
+        GitHubApiException api => (int)api.StatusCode >= 500,
+        _ => exception is HttpRequestException or TimeoutException or OperationCanceledException,
+    };
 
     /// <summary>The newest commit before <paramref name="heldCommit"/> that fits, or null.</summary>
     private IObservable<string?> NewestFittingCommit(
@@ -837,13 +853,23 @@ public sealed class GitHubSyncService
         IObservable<string?> FirstFitting(ImmutableList<string> rest)
             => rest.IsEmpty
                 ? Observable.Return<string?>(null)
-                : Judge(rest[0]).SelectMany(verdict => verdict switch
+                : JudgeOrPassOver(rest[0]).SelectMany(verdict => verdict switch
                 {
                     ModuleSyncOutcomeKind.Synced => Observable.Return<string?>(rest[0]),
                     // The Space already holds this one: everything further back is older.
                     ModuleSyncOutcomeKind.Unchanged => Observable.Return<string?>(null),
                     _ => FirstFitting(rest.RemoveAt(0)),
                 });
+
+        IObservable<string> JudgeOrPassOver(string commit)
+            => Judge(commit).Catch((Exception ex) =>
+            {
+                if (MayAnswerLater(ex))
+                    return Observable.Throw<string>(ex);
+                logger?.LogWarning(ex, "[ModuleSync] {Repo}: commit {Commit} could not be judged — passed over",
+                    repoUrl, Short(commit));
+                return Observable.Return(ModuleSyncOutcomeKind.Declined);
+            });
 
         // The cheap questions first: one file, then the ancestry, and the whole package only for a
         // commit that passes both.
