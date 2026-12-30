@@ -78,6 +78,10 @@ public sealed class PluginUpdateWatcher : Microsoft.Extensions.Hosting.IHostedSe
     private ImmutableDictionary<string, WatchedPackageSource> watchedOrigins =
         ImmutableDictionary<string, WatchedPackageSource>.Empty.WithComparers(StringComparer.Ordinal);
 
+    /// <summary>Whether the catalog nodes, and the configured sources, have been read into
+    /// <see cref="watchedOrigins"/>. Until both have, its silence about an origin proves nothing.</summary>
+    private volatile bool catalogsRead, configurationRead;
+
     /// <summary>The head sha each build node last evicted the listing cache for, so two origins on
     /// one repository evict once per green build. Instance state — one per mesh.</summary>
     private readonly ConcurrentDictionary<string, string> lastEvicted = new(StringComparer.Ordinal);
@@ -155,11 +159,13 @@ public sealed class PluginUpdateWatcher : Microsoft.Extensions.Hosting.IHostedSe
                 {
                     foreach (var node in change.Items)
                         WatchCatalog(node);
+                    catalogsRead = true;
                 },
                 ex => logger?.LogWarning(ex, "Plugin update watcher could not read the catalog set."));
         subscriptions.Add(sub);
 
         WatchConfiguredSources();
+        configurationRead = true;
         ArmSafetyNet();
     }
 
@@ -507,9 +513,14 @@ public sealed class PluginUpdateWatcher : Microsoft.Extensions.Hosting.IHostedSe
             ? new InstallOriginBinding(origin, id => Census(origin, id))
             : null;
 
-    /// <summary>Whether this installation still watches <paramref name="origin"/>.</summary>
+    /// <summary>
+    /// Whether this installation still watches <paramref name="origin"/>, or cannot say yet: the catalog nodes
+    /// are read asynchronously at start, and a registry pass that runs before their answer must not take an
+    /// origin for one that is gone. A later pass decides on the complete set.
+    /// </summary>
     /// <param name="origin">An <see cref="InstallOrigin"/>.</param>
-    internal bool Watches(string origin) => watchedOrigins.ContainsKey(origin);
+    internal bool MayWatch(string origin) =>
+        !catalogsRead || !configurationRead || watchedOrigins.ContainsKey(origin);
 
     /// <summary>Which watched repositories other than <paramref name="self"/> list
     /// <paramref name="packageId"/>, read through each watched source at its own ref (the

@@ -952,7 +952,7 @@ internal static class PackageUpdateReconciler
         PackageHoldAuthority.StepsBack(record, pkg)
         && (string.IsNullOrEmpty(record.Origin)
             || string.Equals(record.Origin, pass, StringComparison.Ordinal)
-            || hub.ServiceProvider.GetService<PluginUpdateWatcher>()?.Watches(record.Origin) == true);
+            || hub.ServiceProvider.GetService<PluginUpdateWatcher>()?.MayWatch(record.Origin) == true);
 
     /// <summary>
     /// Leaves the installed version alone and says why, ONCE per install, on the record
@@ -974,12 +974,20 @@ internal static class PackageUpdateReconciler
             $"skipped: {PackagePlatformFloorGate.RecordVersionOf(pkg)}, listed by {pass} at {sourceRef}, is older than the "
             + $"installed {PackagePlatformFloorGate.RecordVersionOf(r)}; an unattended update never goes back "
             + "(install it by hand to go back)";
-        logger?.LogWarning("Package update: {Id} — {Skipped}", pkg.Id, Sentence(record));
+        // Logged with the write, not before it: a pass that finds the reason already recorded says nothing.
+        string? said = null;
         return accessService.RunAsSystem(() => hub.GetMeshNodeStream(recordPath)
-                .Update<PackageManifest>(current => ToSay(current)
-                    ? current with { OlderListingSkipped = Sentence(current) }
-                    : current))
+                .Update<PackageManifest>(current =>
+                {
+                    said = ToSay(current) ? Sentence(current) : null;
+                    return said is null ? current : current with { OlderListingSkipped = said };
+                }))
             .Take(1)
+            .Do(_ =>
+            {
+                if (said is not null)
+                    logger?.LogWarning("Package update: {Id} — {Skipped}", pkg.Id, said);
+            })
             .Select(_ => Unit.Default)
             .DefaultIfEmpty(Unit.Default)
             .Catch((Exception ex) =>
