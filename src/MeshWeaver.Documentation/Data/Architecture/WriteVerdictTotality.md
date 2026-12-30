@@ -723,11 +723,30 @@ RequestTimeout").
 |---|---|---|
 | Create | `Timeout` from handler entry, over the chain up to the written row | `Unavailable`, naming the stage: `authorship-source`, `existence-read`, `partition-bootstrap`, `write-guards`, `validators: <validator> (i/n)` (or `validators: resolving`), `nodetype-resolution`, `write-admission`, `write` — though `write-admission` normally answers first, with a definite refusal (see *A flood into one partition* below) |
 | Create, after the write | the same deadline, as a VERDICT only — a post-creation handler still running is neither cancelled nor rolled back, because it may yet land its own writes | `Unavailable`: "written, a post-creation step had not finished, the outcome is unknown", naming what the leg was waiting at: `post-creation-handlers: resolving`, `… matching <handler> (i/n)`, `… <handler> (i/n)`, `… <handler> (i/n): discovering additional nodes` or `… <handler> (i/n): additional nodes` — a later completion or compensation is not answered twice |
-| Copy | `Timeout` from handler entry | `Unknown` with the `Copy reached no verdict:` prefix, naming the stage and, for the create leg, how many of its target writes were made, when the first and the last of them were, and the TARGET paths still outstanding (ten by name, the rest counted; #10467) |
+| Copy | `Timeout` from handler entry | `Unknown` with the `Copy reached no verdict:` prefix, naming the stage and, for the create leg, how many of its target writes were made and when, which are still being written, and how many were withdrawn and where they waited (see *A copy that gives up starts no further write* below) |
 | Move | ONE move-wide deadline, `Timeout` from entry; its delete pre-flight's ladder moved one rung inside it (`NestedTimeout` stage, then leg, then absence probe) so the pre-flight can still name the silent descendant first | `Unavailable` naming the stage (`delete-preflight`, `copy`) when nothing at the source was touched; `Unknown` with "the copy had already landed" when it stalls in `delete-source`; a copy that ANSWERED a failure carries the copy's own reason and transcript, never re-derived from the wording |
 
 Each stage is also stamped on the request's fate trail (`CREATE_STAGE …`, `COPY_STAGE …`), so a trail
 that ends early names the leg that was running instead of ending at `CREATE_CHAIN_SUBSCRIBED`.
+
+**A copy that gives up starts no further write** (MeshWeaver#10467). Each target create of a copy has a
+budget of its own, and it ends after the copy's. On a slow store the copy therefore answered "failed"
+while most of its creates still waited for their turn, and they went on to write for seconds. The
+copy's creates now carry the copy's group (`CreateNodeRequest.CopyGroup`, resolved by the mesh-scoped
+`CopyCreateRegistry`). At the copy's deadline:
+
+- a create that has **not started to write** is withdrawn, whether it is at a validator, waiting for
+  admission, queued in the store's lane or still on its way to its handler. It never writes;
+- a create that **is writing** finishes, and what it writes stays. The answer names it under "still being
+  written", because it is given at the deadline and does not wait for that write;
+- a create that had already been **answered with a failure** (a page the target refuses, say) is named
+  under "failed". It does not end the copy: every create runs to its own verdict (#6951), so only the
+  deadline can leave creates in flight;
+- starting and being withdrawn are decided under one lock (`CopyCreateTurn`), so no create is both.
+
+No budget changed. A withdrawn create logs no Error line of its own; the copy's line carries the stage
+each one was waiting at. A repeated MOVE continues from the rows that are there (#6310). A repeated plain
+COPY is refused, because its target exists. Pinned by `CopyThatGivesUpWithdrawsWaitingPagesTest`.
 
 **What `existence-read` is, and what it is not** (MeshWeaver#7957). The stage opens with
 `IStorageAdapter.Read(node.Path)`, made by the detached create chain once `authorship-source` (and the

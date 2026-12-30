@@ -179,7 +179,7 @@ public class LifecycleRequestsAlwaysReachAVerdictTest(ITestOutputHelper output) 
     /// <summary>
     /// #10467: a subtree copy that ran out of time named at most ten outstanding targets and neither how
     /// many there were nor how many had been written, so "one leg stopped it" and "it was writing, too
-    /// slowly" read the same. The verdict now says how far it got, and when.
+    /// slowly" read the same. The verdict now says how far it got, when, and where the rest was waiting.
     /// </summary>
     [Fact(Timeout = 60000)]
     [ExpectsTimeoutTerminal(TimeoutTerminalKinds.LifecycleStalled,
@@ -209,9 +209,11 @@ public class LifecycleRequestsAlwaysReachAVerdictTest(ITestOutputHelper output) 
         response.Written.Should().HaveCount(3, "the root and two children were written");
         response.Error.Should().Contain("3 of 15 written, the first at ",
             "the verdict says how far the copy got, not only what is missing");
-        response.Error.Should().Contain($"{target}/c02", "the outstanding targets are still named");
-        response.Error.Should().Contain($"{target}/c11 and 2 more",
-            "a list cut at ten says how many it left out");
+        response.Error.Should().Contain("12 withdrawn before they started and not written",
+            "a create that never got as far as its write is taken back, not left to land later");
+        response.Error.Should().Contain(
+            $"12 waiting at validators: {nameof(SilentCreationValidator)} (",
+            "the withdrawn creates log no line of their own, so the copy says where they were waiting");
     }
 
     [Fact(Timeout = 60000)]

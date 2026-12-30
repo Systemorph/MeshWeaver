@@ -47,6 +47,14 @@ public record CreateNodeRequest(MeshNode Node)
     public string? AuthorshipFrom { get; init; }
 
     /// <summary>
+    /// The running copy this create belongs to; set by the copy itself (MeshWeaver#10467), <c>null</c> on
+    /// every other create. When that copy gives up before this create has started to write, the create is
+    /// withdrawn: it writes nothing and is answered <see cref="NodeCreationRejectionReason.Unavailable"/>.
+    /// It decides nothing else, and grants nothing.
+    /// </summary>
+    public string? CopyGroup { get; init; }
+
+    /// <summary>
     /// Optional initialization payload forwarded to the newly-created node's hub
     /// after persistence succeeds. Lets a single CreateNodeRequest atomically
     /// create the node AND queue the first message of work for it — e.g. a
