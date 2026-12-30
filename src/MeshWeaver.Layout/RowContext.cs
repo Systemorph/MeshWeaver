@@ -32,9 +32,15 @@ public record RowContext
     /// </summary>
     public string? Pointer { get; init; }
 
-    /// <summary>The row's position in the rendered collection, when it has one. Diagnostic only —
-    /// never re-resolve the row by it.</summary>
+    /// <summary>The row's position in the rendered collection, when it has one. A hint only —
+    /// never take the row at this position for the row that was rendered there.</summary>
     public int? Index { get; init; }
+
+    /// <summary>
+    /// How many rows the client showed when it rendered this one, when it knows. An unchanged count
+    /// is what tells a row whose value changed in place from a row that is gone.
+    /// </summary>
+    public int? Count { get; init; }
 
     /// <summary>
     /// The row's value as the client rendered it. Arrives as JSON (<see cref="JsonElement"/> or

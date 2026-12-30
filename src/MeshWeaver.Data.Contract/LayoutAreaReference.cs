@@ -111,6 +111,11 @@ public record LayoutAreaReference : WorkspaceReference<EntityStore>
     /// Decodes a node-bound DataContext produced by <see cref="GetMeshNodeDataContext"/>. Returns
     /// <c>null</c> when <paramref name="dataContext"/> is not node-bound (an ordinary
     /// <c>/data/{id}</c> context), so the binding hot path can branch cheaply.
+    ///
+    /// <para>A client renders a list bound to a node array (<c>ItemTemplateControl</c>) by giving each
+    /// row the list's context plus <c>/{index}</c>. That trailing index is part of the sub path here
+    /// (<c>mentions</c> + <c>/2</c> reads as <c>mentions/2</c>), so a field inside the row is bound to
+    /// the node like any other field (MeshWeaver#9585).</para>
     /// </summary>
     public static (string NodePath, bool BindContent, string? SubPath)? TryParseMeshNodeDataContext(string? dataContext)
     {
@@ -118,13 +123,16 @@ public record LayoutAreaReference : WorkspaceReference<EntityStore>
             return null;
         var trimmed = dataContext.StartsWith('/') ? dataContext[1..] : dataContext;
         var parts = trimmed.Split('/');
-        if (parts.Length is < 3 or > 4 || parts[0] != MeshNodePrefix)
+        if (parts.Length is < 3 or > 5 || parts[0] != MeshNodePrefix)
+            return null;
+        var rowIndex = parts.Length == 5 ? parts[4] : null;
+        if (rowIndex is not null && (rowIndex.Length == 0 || !rowIndex.All(char.IsAsciiDigit)))
             return null;
         var bindContent = parts[2] != MeshNodeFieldsTarget; // default to content for unknown token
         try
         {
-            var subPath = parts.Length == 4 ? Base64UrlDecode(parts[3]) : null;
-            return (Base64UrlDecode(parts[1]), bindContent, subPath);
+            var subPath = parts.Length >= 4 ? Base64UrlDecode(parts[3]) : null;
+            return (Base64UrlDecode(parts[1]), bindContent, rowIndex is null ? subPath : $"{subPath}/{rowIndex}");
         }
         catch (FormatException)
         {
