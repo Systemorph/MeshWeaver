@@ -128,6 +128,33 @@ Under a genuinely slow store the writer therefore sees the ack arrive late — `
 completes with success — and `ADVANCE_WITHOUT_HANDOFF` at 5 s still says the successor diffed against
 the mirror. That warning is now the one to read for storage pressure; it is not a failed write.
 
+### Which wait a slow save sat in
+
+`FLUSH_OUTLIVED_BOUND` says that a save is late, not why. When a save that took 10 s or longer ends, the
+storage guard (`SubtreeDeletionGuardStorageAdapter`), which every write of a mesh node passes, logs where
+its time went (#9572):
+
+```
+[StoreWrite] slow save path=… nodes=1 total=12400ms lane=0ms slot=11800ms store=550ms after=20ms elsewhere=30ms
+```
+
+| Field | The save was | Look at |
+|---|---|---|
+| `lane` | queued behind other writes of its own subtree | the write ahead of it: it has a line of its own if it was slow |
+| `slot` | at its turn, but every write slot of the process was taken | the saves holding the slots, in any partition |
+| `store` | in the backend, its change notification included | the backend's own line; for Postgres `[PgWrite] slow TURN` splits it further |
+| `after` | answered, while the caller worked on the answer and still held the lane | the code composed onto that write |
+| `elsewhere` | in no write lane | what runs before the store: routing, a hub's queue, the write guards |
+
+It is a reading, not a limit: nothing is stopped by it. Pinned by `ASlowSaveSaysWhereItWaitedTest`.
+
+🚨 **`store` contains the in-process change feed.** An adapter publishes its change notification before it
+gives the lane and the slot back, and the feed calls its subscribers one after the other on that thread
+([Change Feed Isolation](/Doc/Architecture/ChangeFeedIsolation)). The process-wide feeds let one callback
+through at a time, so a subscriber that is slow on a change in one partition also holds a save in an
+unrelated one. No bound applies to that work. It is one known way to a slow save with an idle database;
+whether it was the cause of a given case is what this line and the backend's line answer.
+
 ## The writer of record does not drop a failed write
 
 The persistence sampler is that writer of record, and until this fix its own store write was the
