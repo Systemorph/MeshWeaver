@@ -3320,11 +3320,7 @@ public static class DataExtensions
                         {
                             hub.NoteRequestStage(request.Id, "PATCH_REPEAT_OVERTAKEN");
                             commitAdmission.Abandon();
-                            AckOnce(false, new MeshNodeError(
-                                MeshNodeErrorCode.Conflict, hubPath,
-                                "a later save of this node was applied before this one could be repeated — this "
-                                + "save was NOT repeated, so it cannot replace the later one; re-read the node "
-                                + "and re-apply if the change is still required"));
+                            AckOnce(false, MeshNodeError.SaveNotRepeated(hubPath));
                             return null;
                         }
                         // Nothing to add: answered like every patch that changes nothing, below.

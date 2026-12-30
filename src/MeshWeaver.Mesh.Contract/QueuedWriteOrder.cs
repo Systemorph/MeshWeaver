@@ -14,4 +14,19 @@ internal sealed record QueuedWriteOrder(
 {
     /// <summary>The queue runs this write again after a conflict.</summary>
     public bool IsRepeat { get; init; }
+
+    /// <summary>
+    /// The version the owner gave to the base this write is handed. That base keeps the version its writer
+    /// started from, one behind the owner's, because it is compared with the mirror.
+    /// </summary>
+    public long? HandedBaseVersion { get; init; }
+
+    /// <summary>Told the version the owner gave to this write, before its state is handed on.</summary>
+    public Action<long?>? Committed { get; init; }
+
+    /// <summary>
+    /// An earlier write this one relied on failed: the owner confirms that nothing is left to change,
+    /// even when this process sees no difference.
+    /// </summary>
+    public bool AskOwner { get; init; }
 }

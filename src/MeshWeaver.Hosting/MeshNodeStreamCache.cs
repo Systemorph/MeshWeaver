@@ -681,6 +681,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         private readonly object gate = new();
         private readonly Dictionary<ReplaySubject<MeshNode>, long> pendingResults = [];
         private long lastTurn;
+        private long? pendingCommittedVersion;
         private int slots;
         private long lastActiveAt = Environment.TickCount64;
         private bool retired;
@@ -762,20 +763,20 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
 
         // A base belongs only to this queue's successor. A late ACK from a retired queue must
         // neither seed a new queue nor erase that new queue's own handoff on eviction.
-        internal MeshNode? TakePendingSelfWrite()
+        internal (MeshNode? Node, long? CommittedVersion) TakePendingSelfWrite()
         {
             lock (gate)
             {
-                var value = pendingSelfWrite;
+                var value = (pendingSelfWrite, pendingCommittedVersion);
                 pendingSelfWrite = null;
                 return value;
             }
         }
 
-        internal void SetPendingSelfWrite(MeshNode node)
+        internal void SetPendingSelfWrite(MeshNode node, long? committedVersion)
         {
             lock (gate)
-                if (!retired) pendingSelfWrite = node;
+                if (!retired) (pendingSelfWrite, pendingCommittedVersion) = (node, committedVersion);
         }
 
         internal void Stop(Exception error)
@@ -3649,8 +3650,13 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 // 🚨 Consume the predecessor's locally-computed state from this queue owner. Taken
                 // (and REMOVED) here rather than read in place so it can only ever inform the single
                 // next write: if this one produces no local emit, the write after it reads the mirror.
-                var pendingSelfWrite = queue.TakePendingSelfWrite();
-                var order = queue.BeginTurn(req);
+                var (pendingSelfWrite, handedBaseVersion) = queue.TakePendingSelfWrite();
+                long? committedVersion = null;
+                var order = queue.BeginTurn(req) with
+                {
+                    HandedBaseVersion = handedBaseVersion,
+                    Committed = version => committedVersion = version
+                };
 
                 // 🚨 THE QUEUE'S ADVANCE SIGNAL — issue #2346, and the residual half of #2305 / #2291.
                 //
@@ -3707,7 +3713,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                                 // A verdict that arrives after the next write started informs nobody:
                                 // it is older than what that write hands forward.
                                 if (local is not null && !order.Overtaken())
-                                    queue.SetPendingSelfWrite(local);
+                                    queue.SetPendingSelfWrite(local, committedVersion);
                                 SettleHandoff();
                             },
                             allOrNothing: req.AllOrNothing, order: order with { IsRepeat = req.Attempt > 0 });

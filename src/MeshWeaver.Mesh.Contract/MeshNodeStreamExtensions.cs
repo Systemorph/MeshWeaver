@@ -2377,6 +2377,28 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             // is still on its way to the store, that state may never be stored, so the answer waits for the
             // earlier write's own — which always comes, whatever this queue does — and at most as long as
             // any write waits for its verdict. An earlier write that failed makes this one decide again.
+            // Counted from the caller's request, so waiting in the queue does not lengthen it; a write
+            // that waited there for long still gets a moment.
+            TimeSpan WaitForEarlierWrites()
+            {
+                var limit = LatePatchResponseRegistry.LateResponseWatchBound + VerdictBoundGrace;
+                var left = order is null ? limit : limit - (DateTimeOffset.UtcNow - order.RequestedAt);
+                return left < ShortestWaitForEarlierWrites ? ShortestWaitForEarlierWrites : left;
+            }
+
+            // Writes that lost their owner together are repeated in their order: the later one first would
+            // make the owner refuse the earlier one, and a line it adds would be gone.
+            var isRepeat = attempt > 0 || order?.IsRepeat == true;
+            var baseStands = true;
+            IObservable<MeshNode> InOrder(IObservable<MeshNode> baseState)
+                => isRepeat && order?.EarlierWrites is { } earlier
+                    ? earlier.Take(1)
+                        .Timeout(WaitForEarlierWrites())
+                        .Catch(Observable.Return(false))
+                        .Do(stored => baseStands = stored)
+                        .SelectMany(_ => baseState)
+                    : baseState;
+
             void CompleteUnchanged(MeshNode unchanged)
             {
                 void Done()
@@ -2391,12 +2413,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                     Done();
                     return;
                 }
-                // Counted from the caller's request, so waiting in the queue does not lengthen it; a write
-                // that waited there for long still gets a moment.
-                var limit = LatePatchResponseRegistry.LateResponseWatchBound + VerdictBoundGrace;
-                var bound = order is null ? limit : limit - (DateTimeOffset.UtcNow - order.RequestedAt);
-                if (bound < ShortestWaitForEarlierWrites)
-                    bound = ShortestWaitForEarlierWrites;
+                var bound = WaitForEarlierWrites();
                 composite.Add((order?.EarlierWrites ?? Observable.Return(true))
                     .Take(1)
                     .SelectMany(stored => stored ? RunningFlush() ?? Observable.Return(true) : Observable.Return(false))
@@ -2407,12 +2424,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                         {
                             if (stored)
                                 Done();
-                            else if (attempt < MaxOwnerDisposingReenqueues && order?.Overtaken() != true)
+                            else if (attempt < MaxOwnerDisposingReenqueues)
+                                // Decided on the owner's state, and no longer on the write that failed.
                                 using (accessServiceAtEntry is not null && capturedContextAtEntry is not null
                                     ? accessServiceAtEntry.SwitchAccessContext(capturedContextAtEntry)
                                     : null)
                                     composite.Add(UpdateRemote(update, attempt + 1, correlationId: corr,
-                                        ownerSaidNeverApplied: true, allOrNothing: allOrNothing, order: order)
+                                        ownerSaidNeverApplied: true, allOrNothing: allOrNothing,
+                                        order: order is null ? null : order with { EarlierWrites = null, AskOwner = true })
                                         .Subscribe(observer));
                             else
                                 observer.OnError(NotRepeated());
@@ -2433,11 +2452,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                         }));
             }
 
-            MeshNodeStreamException NotRepeated() => new(new MeshNodeError(
-                MeshNodeErrorCode.Conflict, _path!,
-                $"This update of '{_path}' did not go through at first, and a later save has started since. It was "
-                + "NOT repeated, so it cannot replace the later one — re-read the node and re-apply if the change "
-                + "is still required."));
+            MeshNodeStreamException NotRepeated() => new(MeshNodeError.SaveNotRepeated(_path!));
 
             // Wait for the per-node hub's initial SubscribeResponse before
             // running the user lambda — the lambda needs a non-null current
@@ -2460,7 +2475,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             // as a success for a write that is nowhere: #3477. Only the owner can tell that apart
             // from a merge that did survive, so that one case re-reads from the owner. See
             // ReattemptBaseSource.
-            var initialSub = ReattemptBaseSource(
+            var initialSub = InOrder(ReattemptBaseSource(
                     ownerSaidNeverApplied,
                     PatchBaseSource(
                         RebaseSource(
@@ -2514,7 +2529,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                         + "carries it: the echo of a merge whose durable flush died with the activation. "
                         + "Diffing against it would post nothing and report success for a write that is "
                         + "nowhere (#3477). Re-reading the base from the owner instead",
-                        _workspace.Hub.Address, _path, attempt, corr))
+                        _workspace.Hub.Address, _path, attempt, corr)))
                 // Says which base this write actually built on — the one question worth asking when a
                 // cross-hub write's field comes back refused. SELF_REBASE means the mirror had not
                 // caught up and we diffed against our own predecessor's result instead.
@@ -2534,13 +2549,20 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // #9206: read AFTER `current`. Not overtaken now means `current` cannot hold a
                             // later write of this queue, so the owner's merge guard still protects one that
                             // starts from here on.
-                            var overtaken = (attempt > 0 || order?.IsRepeat == true) && order?.Overtaken() == true;
-                            if (overtaken && sent is null)
+                            var overtaken = isRepeat && order?.Overtaken() == true;
+                            if (overtaken && sent is null
+                                // What it asks for is in place: nothing to repeat, the owner confirms it below.
+                                && !PostsNothing(current, update(current), _workspace.Hub.JsonSerializerOptions))
                             {
                                 observer.OnError(NotRepeated());
                                 return;
                             }
                             var repeated = overtaken ? sent : null;
+                            // The version the OWNER gave to `current`: a handed-over base carries the one
+                            // its writer started from.
+                            var baseVersion = ReferenceEquals(current, pendingSelfWrite)
+                                ? order?.HandedBaseVersion ?? current.Version
+                                : current.Version;
                             var updated = repeated?.Updated ?? update(current);
                             // 🚨 Gate ONE of two. The other is `patch.Count == 0` below. Both are
                             // spelled through the helpers PostsNothing composes, so the phantom
@@ -2551,7 +2573,8 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // below would then report "saved" for a write no store ever took, so
                             // neither is taken: the write is posted and the owner's store decides.
                             var lastWriteRefused = writeOutcomes?.WasRefused(_path) == true;
-                            if (repeated is null && !lastWriteRefused && IsRecordNoOp(current, updated))
+                            var askOwner = lastWriteRefused || order?.AskOwner == true;
+                            if (repeated is null && !askOwner && IsRecordNoOp(current, updated))
                             {
                                 // A lambda that returns the node unchanged is a legitimate
                                 // no-op (an identical upsert, a guard `return node`, a
@@ -2579,6 +2602,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 // the owner is believed to hold (the mirror, or a predecessor's ACKED
                                 // result). Carrying it keeps the chain intact across a no-op instead
                                 // of dropping the successor back onto a mirror that may be behind.
+                                order?.Committed?.Invoke(baseVersion);
                                 onLocalState?.Invoke(current);
                                 CompleteUnchanged(current);
                                 return;
@@ -2609,11 +2633,12 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // MeshNode.ContentEquals refuses outright. PostsNothing now covers both
                             // gates, so a re-attempt whose owner said the write never applied can no
                             // longer exit here against a phantom base (#3477).
-                            if (repeated is null && !lastWriteRefused && patch.Count == 0)
+                            if (repeated is null && !askOwner && patch.Count == 0)
                             {
                                 diagLogger?.LogDebug(
                                     "[UpdateRemote] NO-OP hub={Hub} target={Path} — diff empty after serialisation",
                                     _workspace.Hub.Address, _path);
+                                order?.Committed?.Invoke(baseVersion);
                                 onLocalState?.Invoke(current);
                                 CompleteUnchanged(current);
                                 return;
@@ -2629,7 +2654,8 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // This preserves the audit trail UpdateNodeRequest used to stamp
                             // from UpdatedBy now that writes go through stream.Update.
                             var stamped = false;
-                            if (repeated is null)
+                            // An empty patch only asks the owner to confirm; a stamp would make it a change.
+                            if (repeated is null && (patch.Count > 0 || lastWriteRefused))
                                 updated = ApplyAuditStamp(current, updated, capturedContextAtEntry, out stamped);
                             if (stamped)
                                 // 🚨 O(1) in the node — issue #1284. The stamp touches exactly two
@@ -2703,12 +2729,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // armed and the subject is registered.
                             // What a repeat of this attempt sends again, should a later write overtake it.
                             var sentNow = repeated ?? new SentPatch(patchJson,
-                                baseValues?.ToJsonString(jsonOpts), current.Version, updated);
+                                baseValues?.ToJsonString(jsonOpts), baseVersion, updated);
                             var patchRequest = new PatchDataRequest(new MeshNodeReference(), new RawJson(sentNow.Patch))
                             {
                                 BaseValues = sentNow.BaseValues is null ? null : new RawJson(sentNow.BaseValues),
                                 AllOrNothing = allOrNothing,
-                                RepeatOfVersion = repeated?.BaseVersion
+                                // An earlier write that failed took its state with it, and the number of a lost
+                                // state is given out again. No version then says that nothing newer was applied.
+                                RepeatOfVersion = repeated is null ? null : baseStands ? repeated.BaseVersion : -1
                             };
                             Func<PostOptions, PostOptions> patchPostOptions = o =>
                             {
@@ -2950,6 +2978,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                     // the owner then refused as a conflict that never happened.
                                     // Publishing here also RELEASES the queue slot, so the successor
                                     // starts on the ack instead of sitting out QueueAdvanceBound.
+                                    order?.Committed?.Invoke(resp.CommittedVersion);
                                     onLocalState?.Invoke(updated);
                                     diagLogger?.LogDebug(
                                         "[UpdateRemote] LATE_ACK hub={Hub} target={Path} corr={Corr} — the owner committed; completing the caller on its verdict",
@@ -3299,9 +3328,11 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                             // terminal would stall the successor. It does not:
                                             // the successor waits on the hand-off, which is issued
                                             // right here, on the ack.
+                                            var committed = CommittedVersionOf(d.Message, _jsonOptions, diagLogger);
+                                            order?.Committed?.Invoke(committed);
                                             onLocalState?.Invoke(updated);
                                             writeOutcomes?.ClearRefused(_path);
-                                            EmitTerminal(CommittedVersionOf(d.Message, _jsonOptions, diagLogger));
+                                            EmitTerminal(committed);
                                         }
                                     },
                                     ex =>
