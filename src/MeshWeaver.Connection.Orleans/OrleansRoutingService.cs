@@ -19,6 +19,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Orleans.Configuration;
+using Orleans.Core.Internal;
 using Orleans.Runtime;
 using Orleans.Runtime.Placement;
 using Orleans.Streams;
@@ -574,6 +575,16 @@ public class OrleansRoutingService : IRoutingService, IDisposable
     /// initial claim (<see cref="InitialClaim"/>) or as a membership change (1-based).
     /// </summary>
     private const long RefusedReplyClaim = -1L;
+
+    /// <summary>
+    /// How long after a landed round a further refusal counts as evidence that the round registered
+    /// nothing (#10488). Longer than the spacing of the slowest reporter, the question a router asks
+    /// about refused pushes (30 s plus up to 10 s, <c>UnservedAddressAudit</c>).
+    /// </summary>
+    internal static readonly TimeSpan RenewalEvidenceWindow = TimeSpan.FromMinutes(2);
+
+    /// <summary>At most one renewal of a claim per this interval, so refusals cannot turn it into churn.</summary>
+    internal static readonly TimeSpan RenewalCooldown = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Reports that a router could not deliver a reply to <paramref name="address"/>, which this
@@ -2237,8 +2248,54 @@ public class OrleansRoutingService : IRoutingService, IDisposable
                 }));
         }
 
+        // #10488: when a round that followed a refused reply last landed, and when the claim was last
+        // renewed. Both are UTC ticks, 0 for never.
+        long landedAfterRefusal = 0;
+        long renewedAt = 0;
+
+        // Attach answers for the ACTIVATION, not for the directory. When the directory lost the entry
+        // while this activation lives on, Attach reaches it locally and answers true, registers nothing,
+        // and every other process stays cut off. One refusal after such a round proves it: a claim that
+        // had really landed would have been found.
+        bool ClaimIsNotRegistered(long trigger)
+        {
+            var now = DateTime.UtcNow.Ticks;
+            var landed = Volatile.Read(ref landedAfterRefusal);
+            return trigger == RefusedReplyClaim
+                   && landed != 0 && now - landed < RenewalEvidenceWindow.Ticks
+                   && now - Volatile.Read(ref renewedAt) >= RenewalCooldown.Ticks;
+        }
+
+        // Ends the unregistered activation; the claim round after it creates a new one, and creating an
+        // activation is what writes the directory entry.
+        IObservable<bool> RenewClaim() => Observable.Defer(() =>
+        {
+            var grain = GrainWhileRunning<IPodHubGrain>(addressPath);
+            if (grain is null)
+                return Observable.Empty<bool>();
+            Volatile.Write(ref renewedAt, DateTime.UtcNow.Ticks);
+            logger.LogWarning(
+                "Pod-hub claim for {Address} is not in the grain directory although its activation lives here: "
+                + "replies to it are still refused after the claim was asserted again. Registering it anew (#10488).",
+                addressPath);
+            return grain.AsReference<IGrainManagementExtension>().DeactivateOnIdle().AsTask().ToObservable()
+                .Catch<Unit, Exception>(ex =>
+                {
+                    logger.LogDebug(ex, "The unregistered activation of {Address} could not be ended", addressPath);
+                    return Observable.Return(Unit.Default);
+                })
+                .SelectMany(_ => ClaimOnce())
+                .Do(_ => logger.LogWarning(
+                    "Pod-hub claim for {Address} is registered in the grain directory again (#10488).", addressPath));
+        });
+
         attach.Disposable = ClaimTriggers(addressPath, refusedReplies)
-            .Select(_ => ClaimOnce())
+            .Select(trigger => (ClaimIsNotRegistered(trigger) ? RenewClaim() : ClaimOnce())
+                .Do(_ =>
+                {
+                    if (trigger == RefusedReplyClaim)
+                        Volatile.Write(ref landedAfterRefusal, DateTime.UtcNow.Ticks);
+                }))
             // 🚨 SWITCH, not Concat or Merge. A membership change makes every placement decision the
             // in-flight round has already made stale — its next retry would be aimed at a cluster
             // shape that no longer exists — so the new round REPLACES it rather than queueing behind

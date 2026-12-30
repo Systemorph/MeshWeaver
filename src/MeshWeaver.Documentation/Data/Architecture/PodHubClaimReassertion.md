@@ -557,6 +557,46 @@ the whole fault-injection suite (76) passed.
 path to the same state. The fix does not depend on the path. Any refused reply to a live, claimed hub
 re-asserts the claim.
 
+## #10488: the claim answers "attached" and the directory has no entry
+
+The re-assertion of #8891 assumes that `Attach` proves a registration. It does not. During a rolling
+update a living replica was refused every answer and every change event for more than nine minutes. It was
+told so each time, and it asserted its claim each time.
+
+**How the entry is lost** (Orleans 10.4.2 `LocalGrainDirectory`, from the decompiled runtime, and
+reproduced by the test below):
+
+1. Silo H holds the entry of a hub that lives on silo O.
+2. A new silo N joins and takes over that part of the ring. H queues the hand-over.
+3. H leaves before the hand-over ran. A stopping silo drops it
+   (`GrainDirectoryHandoffManager.ProcessAddedSiloAsync` returns when the directory is not running).
+4. O deactivates only the activations whose entry the LEAVING silo held (`OnSiloStatusChange`). By O's
+   ring that is N, not H. So O keeps its activation and nothing tells it.
+
+**Why asserting the claim again did not help.** O's own directory cache still names O. `Attach` reaches
+the living activation locally, finds the local route and answers `true`. Only CREATING an activation writes
+a directory entry, so nothing is registered. The membership trigger, the refused-answer trigger (#8891) and
+the routers' question (#10443) all end in this same call.
+
+**The repair.** When an answer is still refused after a round that a refused answer had started, the claim
+is not in the directory, whatever `Attach` said. The owner then ends its own activation
+(`IGrainManagementExtension.DeactivateOnIdle`) and claims again, which creates and registers a new one.
+
+- Evidence: a second refusal within 2 min of the landed round (`RenewalEvidenceWindow`). Refusals are
+  taken at most every 5 s, so the repair starts about 5 s after the first refusal.
+- Bound: at most one renewal per address every 30 s (`RenewalCooldown`).
+- Log: one Warning when it renews, one when the claim is registered again.
+- Nothing is lost by ending the activation: it holds no state, and no other process could reach it.
+
+**Pinned** by `AHandOverLostInARollIsRepairedByTheOwnerTest` (three silos on production's directory, one
+joins, the old holder leaves with its hand-over held). Without the repair no answer reaches the hub within
+30 s.
+
+**Not established:** that the incident took exactly this path. Its logs show the state (a living replica
+without an entry, claims asserted, a roll in progress), not the hand-over itself. The repair does not
+depend on how the entry was lost. A hub to which nothing is sent does not notice the loss; nobody misses
+anything then either.
+
 ## #9133: a per-node hub can briefly run on two silos when its directory owner leaves
 
 The leave in #7842 has a second face, and it affects per-node hubs (`MessageHubGrain`) as well as pod
