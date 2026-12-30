@@ -313,8 +313,7 @@ public async Task DataChangeRequestOnSubscriber_PropagatesToOwningHub()
         .Should().Emit();
 
     // Source side reflects the write — again, observe until the condition holds.
-    await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
-        .SelectMany(_ => ReadNode(path))
+    await SerialPoll.Every(50.Milliseconds(), () => ReadNode(path))
         .Should().Within(10.Seconds()).Match(n => n?.Name == "Updated");
 }
 ```
