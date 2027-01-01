@@ -108,6 +108,10 @@ public sealed class SpaceInviteService(
         string? locale)
     {
         var normalizedEmail = email.Trim();
+        // Refused, never saved: an entry that is not one plain address would wait for a sign-up that
+        // cannot match it, and nobody would be told.
+        if (!GroupInviteExtensions.IsPlainAddress(normalizedEmail))
+            return Observable.Throw<SpaceInviteOutcome>(GroupInviteExtensions.InvalidAddress(accessService.ViewerLocale()));
         var emailLocale = InvitationLocale(locale, accessService);
 
         // Look up an existing account by email (one-shot initial snapshot) — as System, see AccountLookup.
