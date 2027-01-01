@@ -254,37 +254,26 @@ case "$*" in
       echo "gh: HTTP 403 (https://api.github.com/repos/x/y/actions/workflows/main-cd.yml/dispatches)" >&2
       exit 1
     fi ;;
-  # `commits/<sha>/check-runs` — HEAD's required check, which decides whether HEAD is publishable
-  # at all. Matched BEFORE `*commits/main*`: the handoff reads it by SHA, and a future edit that
-  # read it by ref would otherwise be answered by the tip stub and test nothing.
-  #
-  # 🚨 THERE IS NO PRE-COMPUTED ANSWER HERE, for the same reason GH_RUNS_FIXTURE exists: the whole
-  # discriminator is the step's own `--jq` — select by NAME, sort by `started_at`, take the LAST —
-  # and handing the step a ready-made "completed success" would leave every one of those decisions
-  # untested. A re-run appends a check run, so "take the last" is what stops an old red from
-  # shadowing a green (and an old green from shadowing a red, which is the direction that publishes
-  # an untested tree). Refuse rather than default: a stub that can answer without the filter is the
-  # defect. (Caught in review.)
-  *check-runs*)
+  # The required check of a commit, as `cd-target.py --check` reads it: the Build-and-Test run of the
+  # commit, then the check runs of that run's suite. The REAL script runs over these payloads, so a case
+  # supplies the check runs (GH_CHECKS_FIXTURE) and never a verdict; without them the stub refuses.
+  *actions/workflows/dotnet-test.yml/runs*)
+    printf '{"total_count": 1, "workflow_runs": [{"check_suite_id": 77}]}' ;;
+  *check-suites/77/check-runs*)
     if [ -n "${GH_CHECK_FAIL:-}" ]; then
-      echo "gh: HTTP 502 (https://api.github.com/repos/x/y/commits/abc/check-runs)" >&2
+      echo "gh: HTTP 502 (https://api.github.com/repos/x/y/check-suites/77/check-runs)" >&2
       exit 1
     fi
     if [ -z "${GH_CHECKS_FIXTURE:-}" ]; then
-      echo "stub gh: a check-runs call with no GH_CHECKS_FIXTURE — the harness models the filter, not a verdict" >&2
+      echo "stub gh: a check-runs call with no GH_CHECKS_FIXTURE — a case supplies check runs, not a verdict" >&2
       exit 97
     fi
-    prog=""
-    while [ $# -gt 0 ]; do
-      [ "$1" = "--jq" ] && prog="$2"
-      shift
-    done
-    if [ -z "$prog" ]; then
-      echo "stub gh: a check-runs call with no --jq — the harness models the filter, not the payload" >&2
-      exit 97
-    fi
-    jq -r "$prog" < "$GH_CHECKS_FIXTURE"
-    exit 0 ;;
+    cat "$GH_CHECKS_FIXTURE" ;;
+  # The commit's OWN listing, as GitHub answers it once a commit has been the tip for a day and a half
+  # (MeshWeaver#10511): more than 1,000 check suites, and the green check is no longer among them. A step
+  # that goes back to this listing finds nothing in every case below.
+  *commits/*/check-runs*)
+    printf '{"total_count": 0, "check_runs": []}' ;;
   # Matched explicitly and BEFORE the reads below: a heal comment quotes a run URL, and a body
   # containing `actions/runs` would otherwise fall into the run-list arm and answer a fixture.
   # GH_COMMENT_FAIL makes the comment write FAIL (Copilot on #4565): the seal step's attempt marker is
@@ -434,10 +423,10 @@ def run_step(body: str, env: dict[str, str], rows: list[dict] | None, az_fail: b
         rf = tmp / "runs.json"
         rf.write_text(json.dumps({"workflow_runs": [*listed, OVER]}))
         e["GH_RUNS_FIXTURE"] = str(rf)
-        # Same discipline as `runs`: a real `check_runs` payload the step's OWN `--jq` reduces.
+        # Same discipline as `runs`: a real `check_runs` payload the real script reduces.
         if checks is not None:
             cf = tmp / "checks.json"
-            cf.write_text(json.dumps({"check_runs": checks}))
+            cf.write_text(json.dumps({"total_count": len(checks), "check_runs": checks}))
             e["GH_CHECKS_FIXTURE"] = str(cf)
         e.update(env)
 
@@ -1277,6 +1266,22 @@ def run_own_line_cases(root, case) -> None:
             rc, log, out = run_step(target, {"GITHUB_RUN_ID": "7"}, None, cwd=td)
         case("target: no answer is RED and names no commit", rc != 0 and "::error::" in log and "sha=" not in out, f"rc={rc} out={out}")
 
+    # #10511: `gate`'s own read of the required check, over the REAL script. The stub answers the commit's own
+    # listing of check runs with nothing, as GitHub did for a tip that had been quiet for 43 hours.
+    required = workflow_yaml.step_run(root / WORKFLOW, "required", job_name="gate", expressions={
+        "github.repository": "Systemorph/MeshWeaver", "github.event.workflow_run.conclusion": ""})
+    def checked(status: str, conclusion: str | None) -> list[dict]:
+        return [{"name": "Consolidate test results", "status": status, "conclusion": conclusion, "started_at": "2026-12-30T23:06:12Z"}]
+    for checks, want in ((checked("completed", "success"), ("true", "false", "completed/success")),
+                         (checked("completed", "failure"), ("false", "false", "completed/failure")),
+                         (checked("in_progress", None), ("false", "true", "in_progress/none")),
+                         ([], ("false", "false", "absent/none"))):
+        rc, log, out = run_step(required, {"REASON": "push"}, None, checks=checks)
+        case(f"required: a check that is {want[2]} is read as green={want[0]} pending={want[1]}",
+             rc == 0 and out.startswith("green=%s\npending=%s\nconclusion=%s\n" % want), f"rc={rc} out={out} log={log}")
+    rc, log, out = run_step(required, {"REASON": "push", "GH_CHECK_FAIL": "1"}, None, checks=checked("completed", "success"))
+    case("required: an unreadable check is RED and answers nothing", rc != 0 and "::error::" in log and not out, f"rc={rc} out={out} log={log}")
+
     relevance = extract_step(root, "relevance")
     published, target_sha, tip_sha = "bef7788", "e4e19a3" + "0" * 33, "cd6303a" + "0" * 33
     fake = ("import sys\nif '--newest-set' in sys.argv: print('newest_short=%s'); sys.exit(0)\n"
@@ -1387,8 +1392,7 @@ def run_handoff_cases(root, case) -> None:
     for needle, why in (
         ("workflow run", "no longer dispatches, so the hole-closing arm tests nothing"),
         ("cd-live-publisher.py", "no longer probes for a successor, so the cost control tests nothing"),
-        ("check-runs", "no longer reads HEAD's required check, so the not-green arm tests nothing"),
-        ("sort_by(.started_at)", "no longer takes the LATEST check run, so a re-run reads as its first attempt"),
+        ("cd-target.py --check", "no longer reads HEAD's required check, so the not-green arm tests nothing"),
         ("DELIVERY_LEGS", "no longer reads the shipping legs, so a run that promoted and then failed tests nothing"),
         ("HANDOFF_ELIGIBLE", "lost the one-hop bound, so a deterministic failure loops forever"),
     ):
@@ -1418,7 +1422,7 @@ def run_handoff_cases(root, case) -> None:
         env.update(over)
         return env
 
-    def drive(env, runs, mutate=None, checks=None):
+    def drive(env, runs, mutate=None, checks=None, cwd=None):
         calls: list[str] = []
         b = body
         if mutate is not None:
@@ -1427,7 +1431,7 @@ def run_handoff_cases(root, case) -> None:
                 die(f"the mutation control for `{HANDOFF_STEP_ID}` cannot apply: `{needle}` is no "
                     "longer in the step. A control that cannot mutate proves nothing — re-point it.")
             b = b.replace(needle, repl)
-        rc, log, outputs = run_step(b, env, None, runs=runs, calls_out=calls,
+        rc, log, outputs = run_step(b, env, None, runs=runs, calls_out=calls, cwd=cwd,
                                     checks=GREEN if checks is None else checks)
         dispatched = any("workflow run" in c for c in calls)
         return rc, log, dispatched, calls
@@ -1594,8 +1598,14 @@ def run_handoff_cases(root, case) -> None:
     rc, log, dispatched, _ = drive(handoff(), [me], checks=rerun_red)
     case("a green check RE-RUN red is RED — the latest decides in that direction too",
          not dispatched, f"dispatched={dispatched} log={log}")
-    rc, log, dispatched, _ = drive(handoff(), [me], checks=rerun_red,
-                                   mutate=("sort_by(.started_at) | last", "sort_by(.started_at) | first"))
+    with tempfile.TemporaryDirectory() as td:
+        shutil.copytree(root / ".github/scripts", Path(td) / ".github/scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        reader = Path(td) / ".github/scripts/cd-target.py"
+        text = reader.read_text(encoding="utf-8")
+        if text.count("last = runs[-1] if runs") != 1:
+            die("the mutation control for `cd-target.py` cannot apply: it no longer takes `runs[-1]`. Re-point it.")
+        reader.write_text(text.replace("last = runs[-1] if runs", "last = runs[0] if runs"), encoding="utf-8")
+        rc, log, dispatched, _ = drive(handoff(), [me], checks=rerun_red, cwd=td)
     case("MUTATION CONTROL: taking the FIRST check run instead publishes a tree whose re-run went red",
          dispatched, f"dispatched={dispatched} log={log}")
 
@@ -2035,8 +2045,10 @@ def run_partial_checkout_cases(root, case) -> None:
         for name in files:
             (Path(td) / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(root / name, Path(td) / name)
-        p = subprocess.run([sys.executable, ".github/scripts/cd-live-publisher.py", "--help"], cwd=td, capture_output=True, text=True)
-    case("the live-publisher script loads on the partial checkout of `delivery-verdict`", p.returncode == 0, p.stderr[-600:])
+        loads = {name: subprocess.run([sys.executable, f".github/scripts/{name}", "--help"], cwd=td, capture_output=True, text=True)
+                 for name in ("cd-live-publisher.py", "cd-target.py")}
+    for name, p in loads.items():
+        case(f"`{name}` loads on the partial checkout of `delivery-verdict`", p.returncode == 0, p.stderr[-600:])
     case("the partial-checkout cases found the arm and control-first jobs", {"arm", "control-first"} <= set(seen), str(seen))
 
 

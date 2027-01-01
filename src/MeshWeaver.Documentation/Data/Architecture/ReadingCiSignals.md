@@ -624,6 +624,11 @@ Two bugs that make a monitor lie, both hit in one session:
   pages were requested, not consumed, and `gh api --paginate --jq …` piped into a `read -r` still
   takes the first line. The failure grows with the repository's check volume, so a reader that
   works today starts lying later, silently.
+- **On main's tip the named read goes blind too.** The same endpoint covers only the 1,000 most recent
+  check *suites* of a commit, and every scheduled run adds one to the tip. Measured 2027-01-01: 1,248
+  suites on a tip 43 hours old, its required check green, the named read empty (#10511). To ask about a
+  commit of main, find the workflow's run for that commit and read the check in the run's own suite, as
+  `cd-target.py --check <sha>` does. Pull request heads are not affected: scheduled runs belong to main's tip.
 
 ### 🚨 A comparison against an UNVALIDATED read turns a refusal into "ACT NOW"
 
