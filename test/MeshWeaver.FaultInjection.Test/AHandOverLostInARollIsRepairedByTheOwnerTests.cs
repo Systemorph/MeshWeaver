@@ -130,7 +130,7 @@ public class AHandOverLostInARollIsRepairedByTheOwnerTest(AHandOverLostInARollIs
 
             await refused.Take(1).Should().Within(TimeSpan.FromSeconds(10)).Emit(
                 "the hand-over was lost, so an answer to the hub is refused, or this case lost nothing", ct);
-            await answered.Should().Within(TimeSpan.FromSeconds(30)).Emit(
+            await answered.Should().Within(TestTimeouts.CrossSilo).Emit(
                 "the owner lives and is told that its answers are refused, so it must register its hub again "
                 + "without a further membership change (#10488)", ct);
         }
