@@ -794,7 +794,8 @@ public static class PackageRestartCoordinator
         logger?.LogDebug("[RestartCoordinator] stating {Kind} '{Key}' for {Request}", fact.Kind, key, fact.Request ?? fact.Dispatch ?? "(none)");
         return Ensure(hub)
             .SelectMany(_ => access.RunAsSystem(() => issuer.GetMeshNodeStream(Path)
-                .Update<PackageRestartCoordinatorState>(current => current with
+                // Under its own key, so it may be added again on newer state (#9206).
+                .UpdateAtomic<PackageRestartCoordinatorState>(current => current with
                 {
                     Facts = (current.Facts ?? ImmutableDictionary<string, PackageRestartFact>.Empty).SetItem(key, fact),
                 })))

@@ -818,7 +818,8 @@ public static class CodeNodeType
                 "CodeNodeType: failing run {Activity} dispatched from {Hub}: {Error}",
                 activityPath, hub.Address, error);
         var releaseMirror = ActivityLogAppender.PrepareMirrorRelease(hub, activityPath, logger);
-        hub.GetWorkspace().GetMeshNodeStream(activityPath).Update(curr =>
+        // UpdateAtomic: decided again on newer state, so the failure is still recorded when another write overtook it (#9206).
+        hub.GetWorkspace().GetMeshNodeStream(activityPath).UpdateAtomic(curr =>
                 // 🚨 ContentAs, never `is ActivityLog`. This lambda runs against a LOCAL mirror whose
                 // Content can be a degraded JsonElement, and a plain type test is then null — the
                 // lambda no-ops, no patch is sent, and the run this method exists to FAIL is left

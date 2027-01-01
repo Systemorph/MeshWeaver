@@ -1352,7 +1352,7 @@ The handle auto-dispatches:
 
 Because the cache hands out one shared handle per path, repeated writes do **not** re-subscribe — there is no per-write `SubscribeRequest` churn, and readers (including the GUI) observe every write in order on the same handle.
 
-**A guarded transition is `UpdateAtomic`.** When a patch meets a field another writer changed since the caller's base, the owner refuses that field, keeps the ones that did not conflict, and the lambda runs again. That is right for independent edits and wrong for one decision that sets several fields: an acceptance refused because the invitation was revoked would still leave its `AcceptedAt` behind. `UpdateAtomic` commits all of the patch or none of it (`PatchDataRequest.AllOrNothing`, MeshWeaver#9586):
+**A guarded transition is `UpdateAtomic`.** When a patch meets a field another writer changed since the caller's base, the owner refuses that field, keeps the ones that did not conflict, and the lambda runs again. That is right for independent edits and wrong for one decision that sets several fields: an acceptance refused because the invitation was revoked would still leave its `AcceptedAt` behind. `UpdateAtomic` commits all of the patch or none of it (`PatchDataRequest.AllOrNothing`, MeshWeaver#9586). It is also the form for an update that **adds** something: it is run again on newer state even when a later write overtook it, where an `Update` ends with `Conflict` ([MeshNodeStreamCache](/Doc/Architecture/MeshNodeStreamCache), #9206):
 
 ```csharp
 workspace.GetMeshNodeStream(path).UpdateAtomic<Invitation>(invitation =>

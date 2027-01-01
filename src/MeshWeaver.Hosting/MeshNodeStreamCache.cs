@@ -679,7 +679,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
         // State-only lock, like the read Entry's subscriber pin: never held while dispatching,
         // subscribing, disposing or notifying a result. Concat still serializes the actual writes.
         private readonly object gate = new();
-        private readonly HashSet<ReplaySubject<MeshNode>> pendingResults = [];
+        private readonly Dictionary<ReplaySubject<MeshNode>, long> pendingResults = [];
+        private long lastTurn;
+        private long? pendingCommittedVersion;
         private int slots;
         private long lastActiveAt = Environment.TickCount64;
         private bool retired;
@@ -699,7 +701,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 if (retired) return false;
                 slots++;
                 lastActiveAt = Environment.TickCount64;
-                observeResult = pendingResults.Add(request.Result);
+                observeResult = pendingResults.TryAdd(request.Result, request.Seq);
             }
             // The result and the queue slot settle independently (an optimistic result may precede
             // the owner ACK). Pin BOTH; the same result also pins the existing delayed conflict retry.
@@ -708,6 +710,25 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     () => ReleaseResult(request.Result));
             Subject.OnNext(request);
             return true;
+        }
+
+        /// <summary>Starts the turn of <paramref name="request"/> and says where it stands (#9206).</summary>
+        internal QueuedWriteOrder BeginTurn(UpdateRequest request)
+        {
+            long turn;
+            IObservable<bool>[] earlier;
+            lock (gate)
+            {
+                turn = ++lastTurn;
+                earlier = pendingResults
+                    .Where(pending => pending.Value < request.Seq)
+                    .Select(pending => pending.Key.Select(_ => true).LastOrDefaultAsync().Catch(Observable.Return(false)))
+                    .ToArray();
+            }
+            return new QueuedWriteOrder(
+                () => { lock (gate) return lastTurn != turn; },
+                earlier.Length == 0 ? null : earlier.CombineLatest(all => all.All(stored => stored)).Take(1),
+                request.EnteredAt);
         }
 
         private void ReleaseResult(ReplaySubject<MeshNode> result)
@@ -742,20 +763,20 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
 
         // A base belongs only to this queue's successor. A late ACK from a retired queue must
         // neither seed a new queue nor erase that new queue's own handoff on eviction.
-        internal MeshNode? TakePendingSelfWrite()
+        internal (MeshNode? Node, long? CommittedVersion) TakePendingSelfWrite()
         {
             lock (gate)
             {
-                var value = pendingSelfWrite;
+                var value = (pendingSelfWrite, pendingCommittedVersion);
                 pendingSelfWrite = null;
                 return value;
             }
         }
 
-        internal void SetPendingSelfWrite(MeshNode node)
+        internal void SetPendingSelfWrite(MeshNode node, long? committedVersion)
         {
             lock (gate)
-                if (!retired) pendingSelfWrite = node;
+                if (!retired) (pendingSelfWrite, pendingCommittedVersion) = (node, committedVersion);
         }
 
         internal void Stop(Exception error)
@@ -765,7 +786,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
             {
                 retired = true;
                 pendingSelfWrite = null;
-                results = pendingResults.ToArray();
+                results = pendingResults.Keys.ToArray();
                 pendingResults.Clear();
             }
             // Disposal is idempotent. First stop dispatch and in-flight writes, then terminate
@@ -3626,12 +3647,16 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                 using var callerScope = req.Caller is not null && accessService is not null
                     ? accessService.SwitchAccessContext(req.Caller)
                     : null;
-                var negativeClaim = BeginNegativeProbe(path);
-
                 // 🚨 Consume the predecessor's locally-computed state from this queue owner. Taken
                 // (and REMOVED) here rather than read in place so it can only ever inform the single
                 // next write: if this one produces no local emit, the write after it reads the mirror.
-                var pendingSelfWrite = queue.TakePendingSelfWrite();
+                var (pendingSelfWrite, handedBaseVersion) = queue.TakePendingSelfWrite();
+                long? committedVersion = null;
+                var order = queue.BeginTurn(req) with
+                {
+                    HandedBaseVersion = handedBaseVersion,
+                    Committed = version => committedVersion = version
+                };
 
                 // 🚨 THE QUEUE'S ADVANCE SIGNAL — issue #2346, and the residual half of #2305 / #2291.
                 //
@@ -3661,149 +3686,170 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                     handoff.OnCompleted();
                 }
 
-                // FullNode set ⇒ overwrite (ChangeType.Full wholesale replace); else field-merge.
-                var isOverwrite = req.FullNode is not null;
-                var update = isOverwrite
-                    // An Overwrite asserts the whole node, so it needs no base and leaves none: the
-                    // write after it re-reads the mirror, as it must. It publishes no hand-off either,
-                    // so its slot is released by its own terminal (below) — an overwrite must never
-                    // sit out the QueueAdvanceBound waiting for a signal that cannot come.
-                    ? entry.Handle.Overwrite(req.FullNode!)
-                    // 🚨 The successor's base is published by the write path itself, not read off the
-                    // emission below: the emission has been re-typed for callers, and re-serialising a
-                    // re-typed node need not reproduce the JSON the diff was built from. The callback
-                    // fires only on the owner's ACK (or a no-op) — a rejected or retried write
-                    // publishes nothing, so the entry stays removed and the next write reads the
-                    // mirror, exactly as it did before this change.
-                    : entry.Handle.UpdateQueued(
-                        req.Update, pendingSelfWrite,
-                        local =>
-                        {
-                            // null ⇒ the verdict is in but there is no base to hand forward (a
-                            // re-enqueued attempt, a late terminal NACK). Release the slot; the
-                            // successor re-reads the mirror, which is correct for those cases.
-                            if (local is not null)
-                                queue.SetPendingSelfWrite(local);
-                            SettleHandoff();
-                        },
-                        allOrNothing: req.AllOrNothing);
-
-                // 🚨 Deliver the write's terminal to the caller's result on a subscription
-                // whose lifetime is INDEPENDENT of the queue slot. entry.Handle.Update is
-                // UpdateRemote, which now BOUNDS its wait for the owner's PatchDataResponse
-                // (UpdateResponseWaitBound, ~2s): it emits as soon as the activity is STARTED
-                // (the patch is accepted) and fails fast on a denial/rejection, but on a
-                // busy-owner timeout it falls back to the optimistic snapshot rather than
-                // wait for the round to finish — killing the old 30s "Response did not arrive
-                // in time" GUI stall. RLS is still enforced authoritatively by the owner and a
-                // genuine denial still surfaces fail-fast on the caller's OnError. Tracked in
-                // _inflightWrites for mid-flight cache disposal; self-removes on terminal so
-                // it never accumulates.
-                var inflight = new System.Reactive.Disposables.SingleAssignmentDisposable();
-                _inflightWrites[inflight] = 0;
-                queue.Inflight.Add(inflight);
-                var sawLocalEmit = false;
-                var keepNegativeClaim = 0;
-                void Settle()
+                void Run(UpdateRequest req, MeshNode? pendingSelfWrite)
                 {
-                    if (Volatile.Read(ref keepNegativeClaim) == 0)
-                        CompleteNegativeProbe(path, negativeClaim);
-                    _inflightWrites.TryRemove(inflight, out _);
-                    queue.Inflight.Remove(inflight);
-                    try { inflight.Dispose(); } catch { /* best-effort */ }
-                }
-                inflight.Disposable = update.Finally(Settle).Subscribe(
-                    node =>
+                    var negativeClaim = BeginNegativeProbe(path);
+                    // FullNode set ⇒ overwrite (ChangeType.Full wholesale replace); else field-merge.
+                    var isOverwrite = req.FullNode is not null;
+                    var update = isOverwrite
+                        // An Overwrite asserts the whole node, so it needs no base and leaves none: the
+                        // write after it re-reads the mirror, as it must. It publishes no hand-off either,
+                        // so its slot is released by its own terminal (below) — an overwrite must never
+                        // sit out the QueueAdvanceBound waiting for a signal that cannot come.
+                        ? entry.Handle.Overwrite(req.FullNode!)
+                        // 🚨 The successor's base is published by the write path itself, not read off the
+                        // emission below: the emission has been re-typed for callers, and re-serialising a
+                        // re-typed node need not reproduce the JSON the diff was built from. The callback
+                        // fires only on the owner's ACK (or a no-op) — a rejected or retried write
+                        // publishes nothing, so the entry stays removed and the next write reads the
+                        // mirror, exactly as it did before this change.
+                        : entry.Handle.UpdateQueued(
+                            req.Update, pendingSelfWrite,
+                            local =>
+                            {
+                                // null ⇒ the verdict is in but there is no base to hand forward (a
+                                // re-enqueued attempt, a late terminal NACK). Release the slot; the
+                                // successor re-reads the mirror, which is correct for those cases.
+                                // A verdict that arrives after the next write started informs nobody:
+                                // it is older than what that write hands forward.
+                                if (local is not null && !order.Overtaken())
+                                    queue.SetPendingSelfWrite(local, committedVersion);
+                                SettleHandoff();
+                            },
+                            allOrNothing: req.AllOrNothing, order: order with { IsRepeat = req.Attempt > 0 });
+
+                    // 🚨 Deliver the write's terminal to the caller's result on a subscription
+                    // whose lifetime is INDEPENDENT of the queue slot. entry.Handle.Update is
+                    // UpdateRemote, which now BOUNDS its wait for the owner's PatchDataResponse
+                    // (UpdateResponseWaitBound, ~2s): it emits as soon as the activity is STARTED
+                    // (the patch is accepted) and fails fast on a denial/rejection, but on a
+                    // busy-owner timeout it falls back to the optimistic snapshot rather than
+                    // wait for the round to finish — killing the old 30s "Response did not arrive
+                    // in time" GUI stall. RLS is still enforced authoritatively by the owner and a
+                    // genuine denial still surfaces fail-fast on the caller's OnError. Tracked in
+                    // _inflightWrites for mid-flight cache disposal; self-removes on terminal so
+                    // it never accumulates.
+                    var inflight = new System.Reactive.Disposables.SingleAssignmentDisposable();
+                    _inflightWrites[inflight] = 0;
+                    queue.Inflight.Add(inflight);
+                    var sawLocalEmit = false;
+                    var keepNegativeClaim = 0;
+                    void Settle()
                     {
-                        logger.LogDebug(
-                            "[UpdateQueue] LOCAL_EMIT path={Path} seq={Seq} elapsedFromStart={ElapsedMs}ms",
-                            path, req.Seq, (DateTimeOffset.UtcNow - req.EnteredAt).TotalMilliseconds);
-                        // A successful write proves the owner is live ⇒ clear any storm-breaker
-                        // window so reads/writes re-probe normally.
-                        var invalidatedClaim = InvalidateNegativeProbe(path);
-                        TryRemoveNegativeGeneration(path, invalidatedClaim, out _);
-                        // Write activity refreshes the read entry's idle window — GetEntry
-                        // pinned it at write START; touching again on each terminal keeps
-                        // an in-flight write's upstream out of the idle sweep's reach.
-                        entry.Touch();
-                        sawLocalEmit = true;
-                        req.Result.OnNext(node);
-                        // An Overwrite leaves no base, so its terminal IS its hand-off — see above.
-                        if (isOverwrite) SettleHandoff();
-                    },
-                    ex =>
-                    {
-                        logger.LogWarning(ex,
-                            "[UpdateQueue] FAILED path={Path} seq={Seq} elapsedMs={ElapsedMs}",
-                            path, req.Seq, (DateTimeOffset.UtcNow - req.EnteredAt).TotalMilliseconds);
-                        // Storm-breaker (write side): a terminal "node/hub does not exist" failure
-                        // opens the negative-cache window so subsequent writes AND reads fast-fail
-                        // instead of re-enqueueing doomed PatchDataRequests against a hub that can't
-                        // activate. Only missing-node failures record (not RLS denial / transient),
-                        // so a legitimately-existing node is never falsely suppressed.
-                        if (TryRecordWriteNegative(path, ex, negativeClaim))
-                            Volatile.Write(ref keepNegativeClaim, 1);
-                        entry.Touch();
-                        // 🚨 A Conflict NACK is the owner PRESCRIBING the remedy: "re-read and
-                        // re-apply". This queue re-invokes the caller's mutation on the CURRENT
-                        // mirror on every attempt, so a bounded, delayed re-enqueue IS that remedy —
-                        // the delay lets the mirror catch the intervening write that staled the
-                        // base. Only field-merge Updates retry; the caller's Result stays untouched
-                        // until the retried attempt settles (same ReplaySubject rides along).
-                        if (ShouldRetryConflict(ex, req.FullNode is not null, req.Attempt, MaxConflictRetries)
-                            && System.Threading.Volatile.Read(ref _disposed) == 0)
+                        if (Volatile.Read(ref keepNegativeClaim) == 0)
+                            CompleteNegativeProbe(path, negativeClaim);
+                        _inflightWrites.TryRemove(inflight, out _);
+                        queue.Inflight.Remove(inflight);
+                        try { inflight.Dispose(); } catch { /* best-effort */ }
+                    }
+                    inflight.Disposable = update.Finally(Settle).Subscribe(
+                        node =>
                         {
-                            var retry = req with { Attempt = req.Attempt + 1, EnteredAt = DateTimeOffset.UtcNow };
-                            logger.LogInformation(
-                                "[UpdateQueue] CONFLICT path={Path} seq={Seq} — re-reading and re-applying (attempt {Attempt}/{Max})",
-                                path, req.Seq, retry.Attempt, MaxConflictRetries);
+                            logger.LogDebug(
+                                "[UpdateQueue] LOCAL_EMIT path={Path} seq={Seq} elapsedFromStart={ElapsedMs}ms",
+                                path, req.Seq, (DateTimeOffset.UtcNow - req.EnteredAt).TotalMilliseconds);
+                            // A successful write proves the owner is live ⇒ clear any storm-breaker
+                            // window so reads/writes re-probe normally.
+                            var invalidatedClaim = InvalidateNegativeProbe(path);
+                            TryRemoveNegativeGeneration(path, invalidatedClaim, out _);
+                            // Write activity refreshes the read entry's idle window — GetEntry
+                            // pinned it at write START; touching again on each terminal keeps
+                            // an in-flight write's upstream out of the idle sweep's reach.
+                            entry.Touch();
+                            sawLocalEmit = true;
+                            req.Result.OnNext(node);
+                            // An Overwrite leaves no base, so its terminal IS its hand-off — see above.
+                            if (isOverwrite) SettleHandoff();
+                        },
+                        ex =>
+                        {
+                            logger.LogWarning(ex,
+                                "[UpdateQueue] FAILED path={Path} seq={Seq} elapsedMs={ElapsedMs}",
+                                path, req.Seq, (DateTimeOffset.UtcNow - req.EnteredAt).TotalMilliseconds);
+                            // Storm-breaker (write side): a terminal "node/hub does not exist" failure
+                            // opens the negative-cache window so subsequent writes AND reads fast-fail
+                            // instead of re-enqueueing doomed PatchDataRequests against a hub that can't
+                            // activate. Only missing-node failures record (not RLS denial / transient),
+                            // so a legitimately-existing node is never falsely suppressed.
+                            if (TryRecordWriteNegative(path, ex, negativeClaim))
+                                Volatile.Write(ref keepNegativeClaim, 1);
+                            entry.Touch();
+                            // 🚨 A Conflict NACK is the owner PRESCRIBING the remedy: "re-read and
+                            // re-apply". This queue re-invokes the caller's mutation on the CURRENT
+                            // mirror on every attempt, so a bounded, delayed re-enqueue IS that remedy —
+                            // the delay lets the mirror catch the intervening write that staled the
+                            // base. Only field-merge Updates retry; the caller's Result stays untouched
+                            // until the retried attempt settles (same ReplaySubject rides along).
+                            if (ShouldRetryConflict(ex, req.FullNode is not null, req.Attempt, MaxConflictRetries)
+                                // Run again after a later write, it would replace that one (#9206) —
+                                // unless it is an all-or-nothing update, whose own guard decides again.
+                                && (req.AllOrNothing || !order.Overtaken())
+                                && System.Threading.Volatile.Read(ref _disposed) == 0)
+                            {
+                                var retry = req with { Attempt = req.Attempt + 1, EnteredAt = DateTimeOffset.UtcNow };
+                                logger.LogInformation(
+                                    "[UpdateQueue] CONFLICT path={Path} seq={Seq} — re-reading and re-applying (attempt {Attempt}/{Max})",
+                                    path, req.Seq, retry.Attempt, MaxConflictRetries);
+                                // The retry keeps this write's turn: the hand-off stays open, so the next
+                                // write starts after it — or on QueueAdvanceBound, and then this write has
+                                // been overtaken and is not run again (#9206).
+                                Settle();
+                                var retryTimer = new SingleAssignmentDisposable();
+                                queue.Inflight.Add(retryTimer);
+                                retryTimer.Disposable = Observable.Timer(ConflictRetryDelay)
+                                    .Finally(() => queue.Inflight.Remove(retryTimer))
+                                    .Subscribe(_ =>
+                                {
+                                    try
+                                    {
+                                        // The unresolved result pins this owner throughout the delay.
+                                        // A retired owner's already-failed write must never reappear on
+                                        // a replacement queue after its caller has received a terminal.
+                                        if (System.Threading.Volatile.Read(ref _disposed) == 0
+                                            && queue.IsLive && (req.AllOrNothing || !order.Overtaken()))
+                                        {
+                                            // The timer's thread carries no identity (issue #919).
+                                            using var retryScope = retry.Caller is not null && accessService is not null
+                                                ? accessService.SwitchAccessContext(retry.Caller)
+                                                : null;
+                                            Run(retry, null);
+                                            return;
+                                        }
+                                    }
+                                    catch (Exception retryEx)
+                                    {
+                                        logger.LogWarning(retryEx,
+                                            "[UpdateQueue] conflict retry could not run path={Path} seq={Seq} — surfacing the original conflict",
+                                            path, req.Seq);
+                                    }
+                                    req.Result.OnError(ex);
+                                    SettleHandoff();
+                                });
+                                return;
+                            }
+                            req.Result.OnError(ex);
+                            // Nothing landed, so there is no base to hand forward and nothing to wait
+                            // for: the successor must re-read the mirror, and must do it NOW.
                             SettleHandoff();
                             Settle();
-                            var retryTimer = new SingleAssignmentDisposable();
-                            queue.Inflight.Add(retryTimer);
-                            retryTimer.Disposable = Observable.Timer(ConflictRetryDelay)
-                                .Finally(() => queue.Inflight.Remove(retryTimer))
-                                .Subscribe(_ =>
-                            {
-                                try
-                                {
-                                    // The unresolved result pins this owner throughout the delay.
-                                    // A retired owner's already-failed write must never reappear on
-                                    // a replacement queue after its caller has received a terminal.
-                                    if (System.Threading.Volatile.Read(ref _disposed) != 0
-                                        || !queue.TryEnqueue(retry))
-                                        req.Result.OnError(ex);
-                                }
-                                catch (Exception requeueEx)
-                                {
-                                    logger.LogWarning(requeueEx,
-                                        "[UpdateQueue] conflict retry could not re-enqueue path={Path} seq={Seq} — surfacing the original conflict",
-                                        path, req.Seq);
-                                    req.Result.OnError(ex);
-                                }
-                            });
-                            return;
-                        }
-                        req.Result.OnError(ex);
-                        // Nothing landed, so there is no base to hand forward and nothing to wait
-                        // for: the successor must re-read the mirror, and must do it NOW.
-                        SettleHandoff();
-                        Settle();
-                    },
-                    () =>
-                    {
-                        logger.LogDebug(
-                            "[UpdateQueue] COMPLETE path={Path} seq={Seq} totalElapsed={ElapsedMs}ms",
-                            path, req.Seq, (DateTimeOffset.UtcNow - req.EnteredAt).TotalMilliseconds);
-                        entry.Touch();
-                        req.Result.OnCompleted();
-                        // Backstop for a write that completed without ever emitting: there is no
-                        // verdict coming, so releasing the slot on the QueueAdvanceBound would be a
-                        // pure stall. A completion that FOLLOWS a local emit is deliberately NOT a
-                        // hand-off — that emission is the optimistic one, which is the whole defect.
-                        if (!sawLocalEmit) SettleHandoff();
-                        Settle();
-                    });
+                        },
+                        () =>
+                        {
+                            logger.LogDebug(
+                                "[UpdateQueue] COMPLETE path={Path} seq={Seq} totalElapsed={ElapsedMs}ms",
+                                path, req.Seq, (DateTimeOffset.UtcNow - req.EnteredAt).TotalMilliseconds);
+                            entry.Touch();
+                            req.Result.OnCompleted();
+                            // Backstop for a write that completed without ever emitting: there is no
+                            // verdict coming, so releasing the slot on the QueueAdvanceBound would be a
+                            // pure stall. A completion that FOLLOWS a local emit is deliberately NOT a
+                            // hand-off — that emission is the optimistic one, which is the whole defect.
+                            if (!sawLocalEmit) SettleHandoff();
+                            Settle();
+                        });
+                }
+
+                Run(req, pendingSelfWrite);
 
                 // 🚨 Advance the per-path queue on the HAND-OFF, or on QueueAdvanceBound.
                 // NOT on req.Result: for a busy owner that first signal is UpdateRemote's OPTIMISTIC
