@@ -341,7 +341,7 @@ public sealed class ControlLaneReceiver : IDisposable
                     {
                         Content = record with
                         {
-                            Status = status ?? record.Status,
+                            Status = ControlLaneStatus.After(record.Status, status),
                             Plan = plan ?? record.Plan,
                             PlanDigest = plan?.Digest() ?? record.PlanDigest,
                             UpdatedAt = DateTimeOffset.UtcNow,
