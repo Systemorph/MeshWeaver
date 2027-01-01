@@ -40,6 +40,19 @@ public interface IRemoteMeshClient
     /// <summary>Read a single node by path. Emits null if not found.</summary>
     IObservable<MeshNode?> Get(string path);
 
+    /// <summary>
+    /// Read a single node by path with its <see cref="MeshNode.Content"/> left as the JSON the remote
+    /// sent. Emits null if not found.
+    ///
+    /// <para><see cref="Get"/> reads the content as the type this build has for it, and a member that
+    /// type does not declare is lost there. <see cref="Update"/> replaces the whole node, so a caller
+    /// about to update it uses this read to carry such members over. For showing or storing a node use
+    /// <see cref="Get"/>: a create of a built-in node type with untyped content can be refused.</para>
+    ///
+    /// <para>The default falls back to <see cref="Get"/>, for a client that has no JSON to hand out.</para>
+    /// </summary>
+    IObservable<MeshNode?> GetWithRawContent(string path) => Get(path);
+
     /// <summary>Create a new node. Errors if it already exists.</summary>
     IObservable<System.Reactive.Unit> Create(MeshNode node);
 
