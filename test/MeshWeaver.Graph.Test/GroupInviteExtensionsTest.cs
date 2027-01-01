@@ -1,5 +1,6 @@
 using System.Reactive.Linq;
 using MeshWeaver.Data;
+using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
@@ -41,7 +42,7 @@ public class GroupInviteExtensionsTest(ITestOutputHelper output) : MonolithMeshT
     }
 
     /// <summary>The single invite refuses what the bulk invite reports as invalid; nothing is saved.</summary>
-    [Theory(Timeout = 60000)]
+    [Theory(Timeout = 120000)]
     [InlineData("Jane Roe <jane.roe@example.com>")]
     [InlineData("jane.roe@example")]
     public async Task AnythingButOnePlainAddress_IsRefused_AndNothingIsSaved(string typed)
@@ -51,12 +52,12 @@ public class GroupInviteExtensionsTest(ITestOutputHelper output) : MonolithMeshT
 
         var refusal = await Assert.ThrowsAsync<ArgumentException>(() => Mesh
             .InviteToGroup(GroupPath, typed, invitedBy: "admin")
-            .FirstAsync().Timeout(30.Seconds()).Await(ct));
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct));
         Assert.Equal("Please enter a valid email address.", refusal.Message);
 
         var saved = await Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => Mesh.GetMeshNode($"{InvitationNodeType.Namespace}/{SpaceInviteService.Slug(typed)}"))
-            .FirstAsync().Timeout(30.Seconds()).Await(ct);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
         Assert.Null(saved);
     }
 

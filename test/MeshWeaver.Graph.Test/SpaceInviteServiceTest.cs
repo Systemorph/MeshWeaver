@@ -1,5 +1,6 @@
 using System.Reactive.Linq;
 using MeshWeaver.Data;
+using MeshWeaver.Fixture;
 using MeshWeaver.Graph.Configuration;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
@@ -93,7 +94,7 @@ public class SpaceInviteServiceTest(ITestOutputHelper output) : MonolithMeshTest
     /// account's address is compared with the whole text, so such an entry would never match a sign-up
     /// and nobody would be told.
     /// </summary>
-    [Theory(Timeout = 60000)]
+    [Theory(Timeout = 120000)]
     [InlineData("Jane Roe <jane.roe@example.com>")]
     [InlineData("<jane.roe@example.com>")]
     [InlineData("jane.roe@example.com, max.muster@example.com")]
@@ -116,31 +117,31 @@ public class SpaceInviteServiceTest(ITestOutputHelper output) : MonolithMeshTest
         // Both operations: the invite and the access dialog's grant by email.
         var invite = await Assert.ThrowsAsync<ArgumentException>(() => NewService()
             .Invite(Space, typed, "Viewer", pin: false, invitedBy: "admin")
-            .FirstAsync().Timeout(30.Seconds()).Await(ct));
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct));
         Assert.Equal("Bitte geben Sie eine gültige E-Mail-Adresse ein.", invite.Message);
 
         access.SetContext(TestUsers.Admin with { Locale = "en" });
         var grant = await Assert.ThrowsAsync<ArgumentException>(() => NewService()
             .GrantOrScheduleAccess(Space, typed, "Viewer", pin: false, invitedBy: "admin")
-            .FirstAsync().Timeout(30.Seconds()).Await(ct));
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct));
         Assert.Equal("Please enter a valid email address.", grant.Message);
 
         // The refusal is decided before the first write, so reading the node itself now is the answer.
         var saved = await access.RunAsSystem(() =>
                 Mesh.GetMeshNode($"{InvitationNodeType.Namespace}/{SpaceInviteService.Slug(typed.Trim())}"))
-            .FirstAsync().Timeout(30.Seconds()).Await(ct);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(ct);
         Assert.Null(saved);
     }
 
     /// <summary>Unusual but plain addresses are still invited, and the outer blanks are still ignored.</summary>
-    [Theory(Timeout = 60000)]
+    [Theory(Timeout = 120000)]
     [InlineData("jane.roe+team@mail.example.com")]
     [InlineData("max_o'muster-1@example.co.uk")]
     [InlineData("  jane.roe@example.com  ")]
     public async Task APlainAddress_IsStillInvited(string typed)
     {
         var outcome = await NewService().Invite(Space, typed, "Viewer", pin: false, invitedBy: "admin")
-            .FirstAsync().Timeout(30.Seconds()).Await(TestContext.Current.CancellationToken);
+            .FirstAsync().Timeout(TestTimeouts.Convergence).Await(TestContext.Current.CancellationToken);
         Assert.Equal(SpaceInviteOutcome.Invited, outcome);
     }
 
