@@ -824,7 +824,8 @@ trail (`CREATE_STAGE post-creation-handlers: …`):
 write took most of `MeshOperationOptions.Timeout` ends here as well, with handlers that were given only the
 rest. When less than half of the budget was left, the log line is therefore a different one:
 `… was written only after <written>s of its <budget>s, so its post-creation handlers had not finished in the
-<left>s that remained …`. Read it as a slow write, not as a slow handler. The plain line, `… had not
+<left>s that remained …`. Look first at what was slow up to the write; a handler may still
+have hung in the time it had, and `waiting at` names it. The plain line, `… had not
 finished within <budget>s …`, means the handlers had at least half of the budget. Error telemetry carries a
 line's template and never its values, so the two are told apart there as well.
 

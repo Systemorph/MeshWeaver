@@ -129,7 +129,7 @@ public class PostCreationVerdictIsSaidOnceTest : MonolithMeshTestBase
             Output.WriteLine($"LINE:  {line.Said}");
             response.RejectionReason.Should().Be(NodeCreationRejectionReason.Unavailable);
             line.Said.Should().NotBeNull("the deadline wrote its verdict while the leg was parked");
-            line.Said.Should().Contain("the time went BEFORE the handlers");
+            line.Said.Should().Contain("more than half of the budget was used before they started");
             line.Said.Should().NotContain("had not finished within",
                 "the handlers never had the whole budget");
             line.Said.Should().Contain($"{nameof(ParkingPostCreationHandler)} (", "the step is still named");

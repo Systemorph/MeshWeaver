@@ -2289,7 +2289,7 @@ public static class MeshExtensions
                         // template only.
                         if (PostCreationGotLessThanHalf(createBudget, leftForPostCreation))
                             logger.LogError(
-                                "[CreateNode] {Path} was written only after {Written}s of its {Budget}s, so its post-creation handlers had not finished in the {Left}s that remained (waiting at {Stage}) — the time went BEFORE the handlers; answering 'outcome unknown'",
+                                "[CreateNode] {Path} was written only after {Written}s of its {Budget}s, so its post-creation handlers had not finished in the {Left}s that remained (waiting at {Stage}) — more than half of the budget was used before they started; answering 'outcome unknown'",
                                 resultNode.Path, Math.Round((createBudget - leftForPostCreation).TotalSeconds, 1),
                                 createBudget.TotalSeconds, Math.Round(Math.Max(0, leftForPostCreation.TotalSeconds), 1), waitingAt);
                         else
