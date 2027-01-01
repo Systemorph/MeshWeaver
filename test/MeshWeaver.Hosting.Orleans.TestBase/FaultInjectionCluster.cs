@@ -69,6 +69,16 @@ public class FaultInjectionCluster : IAsyncLifetime, MeshWeaver.Fixture.ITimeout
     protected virtual Type SiloConfiguratorType => typeof(FaultInjectionSiloConfigurator);
 
     /// <summary>
+    /// Adds to the services of every silo, one that joins later included. Unlike the configurator, which
+    /// Orleans creates by type, this runs on the fixture and can hand a silo what the test has decided.
+    /// </summary>
+    /// <param name="siloName">The silo's name.</param>
+    /// <param name="services">The silo's services, after the fixture's own registrations.</param>
+    protected virtual void ConfigureSiloServices(string siloName, IServiceCollection services)
+    {
+    }
+
+    /// <summary>
     /// Whether the silos run Orleans' <c>DistributedGrainDirectory</c> as their default grain directory.
     ///
     /// <para>🚨 <b>True is Orleans' TEST default, not production's</b> (#7842). <c>TestClusterBuilder</c>
@@ -130,6 +140,7 @@ public class FaultInjectionCluster : IAsyncLifetime, MeshWeaver.Fixture.ITimeout
                             // multi-silo host must declare (#4802).
                             services.DeclareCrossProcessChangeDelivery(
                                 "test: CrossProcessChangeRelay (the PostgreSQL LISTEN/NOTIFY model)");
+                            ConfigureSiloServices(siloName, services);
                         }));
             },
             withClient: false);
