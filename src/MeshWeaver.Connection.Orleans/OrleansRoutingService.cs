@@ -576,6 +576,27 @@ public class OrleansRoutingService : IRoutingService, IDisposable
     private const long RefusedReplyClaim = -1L;
 
     /// <summary>
+    /// The time between the two directory reads that must both fail to name this silo before its claim is
+    /// renewed (#10488). Shorter than <see cref="RefusedReplyReclaimCooldown"/>: a newer refusal replaces the
+    /// round, and with a longer wait a steady stream of refusals would replace every round before its second
+    /// read. That cool-down also bounds the reads: one round, so at most two reads, per address and cool-down.
+    /// </summary>
+    internal static readonly TimeSpan LostEntryConfirmation = TimeSpan.FromSeconds(3);
+
+    /// <summary>At most one renewal of a claim per this interval, so refusals cannot turn it into churn.</summary>
+    internal static readonly TimeSpan RenewalCooldown = TimeSpan.FromSeconds(30);
+
+    /// <summary>The activation that holds each address's claim on this silo, as the grain reported it (#10488).</summary>
+    private readonly ConcurrentDictionary<Address, IGrainContext> podHubActivations = new();
+
+    /// <summary>Called by the pod-hub grain when <paramref name="activation"/> accepted the claim of <paramref name="address"/>.</summary>
+    internal void ClaimHeldBy(Address address, IGrainContext activation)
+    {
+        if (podHubClaimRefusals.ContainsKey(address))
+            podHubActivations[address] = activation;
+    }
+
+    /// <summary>
     /// Reports that a router could not deliver a reply to <paramref name="address"/>, which this
     /// process claims (#8891). Called by the silo's refused-reply carrier when it hands the asker its
     /// failure. Re-asserts the claim through <see cref="RefusedReplyClaims"/>.
@@ -2237,8 +2258,72 @@ public class OrleansRoutingService : IRoutingService, IDisposable
                 }));
         }
 
+        // When the claim was last renewed: UTC ticks, 0 for never (#10488).
+        long renewedAt = 0;
+
+        // #10488: a landed claim proves an ACTIVATION here, not a directory entry. When the directory lost
+        // the entry while the activation lives on, this silo's own cache still leads Attach to it: it answers
+        // true, registers nothing, and every other process stays cut off. So after a refused answer the
+        // directory itself is asked. Only when it does not name this silo is the activation ended and the
+        // claim made anew, because creating an activation is what writes the entry. An activation the
+        // directory does name is never touched: ending it would open a moment in which a sender without a
+        // cached address places a throw-away on its own silo and takes the entry.
+        IObservable<bool> EnsureRegistered() => Observable.Defer(() =>
+        {
+            var directory = serviceProvider.GetService<IPodHubDirectory>();
+            var here = serviceProvider.GetService<ILocalSiloDetails>()?.SiloAddress;
+            var grain = GrainWhileRunning<IPodHubGrain>(addressPath);
+            if (directory is null || here is null || grain is null)
+                return Observable.Return(true);
+            IObservable<bool> NamesThisSilo() => Observable.Defer(() => directory.HolderOf(grain.GetGrainId()))
+                .Take(1)
+                .Select(holder => here.Equals(holder));
+            // A hand-over in flight looks the same for a moment, and Orleans' lookup does not wait for it.
+            // So only a second read that does not name this silo either counts as a loss.
+            return NamesThisSilo()
+                .SelectMany(named => named
+                    ? Observable.Return(true)
+                    : Observable.Timer(LostEntryConfirmation, Scheduler.Default).SelectMany(_ => NamesThisSilo()))
+                .Catch<bool, Exception>(ex =>
+                {
+                    // Not known is not "lost": the claim stays, and the next refusal asks again.
+                    logger.LogWarning(ex,
+                        "The grain directory could not be asked who holds {Address}; its claim is left as it is (#10488).",
+                        addressPath);
+                    return Observable.Return(true);
+                })
+                .SelectMany(registered => registered ? Observable.Return(true) : RenewClaim());
+        });
+
+        IObservable<bool> RenewClaim() => Observable.Defer(() =>
+        {
+            var now = DateTime.UtcNow.Ticks;
+            if (now - Volatile.Read(ref renewedAt) < RenewalCooldown.Ticks)
+                return Observable.Return(true);
+            Volatile.Write(ref renewedAt, now);
+            if (!podHubActivations.TryGetValue(address, out var activation))
+            {
+                // A landed claim records its activation, so this is a defect, and it must not look healthy.
+                logger.LogWarning(
+                    "Pod-hub claim for {Address} is not in the grain directory, and the activation that holds it "
+                    + "here is not known, so it cannot be claimed anew (#10488).", addressPath);
+                return Observable.Return(true);
+            }
+            logger.LogWarning(
+                "Pod-hub claim for {Address} is not in the grain directory although its activation lives here. "
+                + "Ending that activation and claiming anew (#10488).",
+                addressPath);
+            activation.Deactivate(new DeactivationReason(DeactivationReasonCode.ApplicationRequested,
+                "The grain directory has no entry for this activation (#10488)."));
+            return activation.Deactivated.ToObservable()
+                .SelectMany(_ => ClaimOnce())
+                .Do(_ => logger.LogWarning("Pod-hub claim for {Address} was claimed anew (#10488).", addressPath));
+        });
+
         attach.Disposable = ClaimTriggers(addressPath, refusedReplies)
-            .Select(_ => ClaimOnce())
+            .Select(trigger => trigger == RefusedReplyClaim
+                ? ClaimOnce().SelectMany(_ => EnsureRegistered())
+                : ClaimOnce())
             // 🚨 SWITCH, not Concat or Merge. A membership change makes every placement decision the
             // in-flight round has already made stale — its next retry would be aimed at a cluster
             // shape that no longer exists — so the new round REPLACES it rather than queueing behind
@@ -2310,6 +2395,9 @@ public class OrleansRoutingService : IRoutingService, IDisposable
             podHubClaimSettled.TryRemove(new KeyValuePair<Address, AsyncSubject<Unit>>(address, settled));
             podHubOutboundReady.TryRemove(new KeyValuePair<Address, AsyncSubject<Unit>>(address, outboundReady));
             podHubClaimRefusals.TryRemove(new KeyValuePair<Address, ISubject<Unit>>(address, refusedReplies));
+            // A successor under the same address reports its own activation with its own claim.
+            if (!podHubClaimRefusals.ContainsKey(address))
+                podHubActivations.TryRemove(address, out IGrainContext? _);
             // Not completed: the trigger chain is unsubscribed by attach.Dispose() just below, and a
             // completed subject under Take(1)…Repeat() would re-arm a timer for ever.
             attach.Dispose();
