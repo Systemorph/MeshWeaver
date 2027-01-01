@@ -445,19 +445,18 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         var ct = TestContext.Current.CancellationToken;
         var path = await NewLog(ct);
         var flush = _held[path] = new HeldFlush();
-        var refused = StoreRefuses(path); // the owner saves its state by itself too
         var overtaken = false;
         var earlier = new AsyncSubject<bool>();
         var first = SaveInOrder(path, new QueuedWriteOrder(() => Volatile.Read(ref overtaken), earlier, DateTimeOffset.UtcNow),
             Line("one"), allOrNothing: mayRunAgain);
         await Reached(flush, ct);
         await EndTheOwner(path, ct);
-        refused.Dispose();
-        // Added at the owner itself: this process may still show the first line, and would bring it back.
+        // Written at the owner itself, as the whole log: whether the first line survived its owner is up to the
+        // store's own retry, and this process may still show it. Here it is lost.
         (await Owned(path)).Should().NotBeNull("CONTROL: the owner is loaded again");
         await Answer(Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() =>
             Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never)!.GetWorkspace().GetMeshNodeStream()
-                .Update(Line("two"))), ct);
+                .Update(n => Line("two")(n with { Content = new ActivityLog("test") }))), ct);
         await Observable.Timer(TimeSpan.Zero, TimeSpan.FromMilliseconds(100))
             .Select(_ => Observable.FromAsync(() => StoredLines(path))).Concat()
             .Should().Within(TestTimeouts.Convergence).Match(lines => lines is ["two"],
