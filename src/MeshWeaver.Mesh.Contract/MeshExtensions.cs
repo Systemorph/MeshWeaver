@@ -1033,6 +1033,12 @@ public static class MeshExtensions
     }
 
     /// <summary>
+    /// Whether the steps up to a create's write left its post-creation leg less than half of the one
+    /// budget they share, so a leg that did not finish is not evidence against its handlers (#10510). Pure.
+    /// </summary>
+    private static bool PostCreationGotLessThanHalf(TimeSpan budget, TimeSpan left) => left < budget / 2;
+
+    /// <summary>
     /// What the post-creation leg of ONE create is doing right now — written by the leg as it
     /// enters each step, read by the verdict deadline on whatever thread the timer fires on.
     /// </summary>
@@ -2151,6 +2157,8 @@ public static class MeshExtensions
                     var mode = tuple.mode;
                     emitted = true;
                     writeTurn.Close();
+                    // What the steps up to the write left of the ONE budget for the post-creation leg (#10510).
+                    var leftForPostCreation = deadline - DateTimeOffset.UtcNow;
                     hub.NoteRequestStage(request.Id, $"CREATE_CHAIN_EMITTED mode={mode}");
 
                     // MeshChangeEvent.Created/Updated already published inside the
@@ -2275,9 +2283,19 @@ public static class MeshExtensions
                             $"'{resultNode.Path}' was written, but a post-creation step had not finished within "
                             + $"{seconds}s (waiting at '{waitingAt}')"));
                         hub.NoteRequestStage(request.Id, $"CREATE_STAGE {CreateStagePostCreationHandlers} deadline");
-                        logger.LogError(
-                            "[CreateNode] {Path} was written, but its post-creation handlers had not finished within {Budget}s (waiting at {Stage}) — answering 'outcome unknown'",
-                            resultNode.Path, createBudget.TotalSeconds, waitingAt);
+                        // 🚨 One deadline covers the write AND this leg, so a write that took most of it
+                        // ends here too, and the line then blamed handlers that had been given next to
+                        // nothing (#10510). Two TEMPLATES, not one value: error telemetry carries the
+                        // template only.
+                        if (PostCreationGotLessThanHalf(createBudget, leftForPostCreation))
+                            logger.LogError(
+                                "[CreateNode] {Path} was written only after {Written}s of its {Budget}s, so its post-creation handlers had not finished in the {Left}s that remained (waiting at {Stage}) — more than half of the budget was used before they started; answering 'outcome unknown'",
+                                resultNode.Path, Math.Round((createBudget - leftForPostCreation).TotalSeconds, 1),
+                                createBudget.TotalSeconds, Math.Round(Math.Max(0, leftForPostCreation.TotalSeconds), 1), waitingAt);
+                        else
+                            logger.LogError(
+                                "[CreateNode] {Path} was written, but its post-creation handlers had not finished within {Budget}s (waiting at {Stage}) — answering 'outcome unknown'",
+                                resultNode.Path, createBudget.TotalSeconds, waitingAt);
                     },
                     // A ONE-SHOT, so it takes the error arm (SubscribeErrorArmRatchetGuard): a faulting
                     // timer source is logged here rather than left with nowhere to go.

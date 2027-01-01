@@ -1097,6 +1097,42 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             : "the safety net is disabled, so only the next successful feed read (a catalog open, an install) runs the reconcile";
 
     /// <summary>
+    /// The line a deferred boot read writes. 🚨 A registry that REFUSED the read and one that did not
+    /// serve it are different findings with different owners, so they are different lines (#10512):
+    /// the refusal used to share the other's sentence and promised "the safety-net pass reads it within
+    /// 00:30:00", which for a refused key or a wrong address never helps. Error telemetry carries a
+    /// line's template and never its values, so with one template nobody could tell a refusal from a
+    /// switched-off safety net without that installation's own log.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="name">The registry's display name.</param>
+    /// <param name="url">The registry's address.</param>
+    /// <param name="attempts">How many reads were made.</param>
+    /// <param name="cause">The last read's fault.</param>
+    /// <param name="safetyNetInterval">The configured safety-net interval; ≤ 0 means off.</param>
+    internal static void LogDeferral(
+        ILogger logger, string name, string url, int attempts, Exception cause, TimeSpan safetyNetInterval)
+    {
+        if (!ShouldRetryFeedRead(cause))
+        {
+            logger.LogError(cause,
+                "[RegistryUpdate] the registry {Name} ({Url}) REFUSED this installation's read of its package feed "
+                + "({Answer}) — installed packages from it are NOT reconciled, and reading again does not change that: "
+                + "check the registry's address and this installation's key and grant. Recorded as PENDING on {Ledger}; "
+                + "the first feed read the registry accepts runs the reconcile. Platform admins have been notified.",
+                name, url,
+                cause is RegistryResponseException answered ? $"HTTP {(int)answered.StatusCode}" : cause.Message,
+                LedgerPath);
+            return;
+        }
+        logger.Log(DeferralLogLevel(safetyNetInterval, transient: true), cause,
+            "[RegistryUpdate] could not read the package feed of {Name} ({Url}) after {Attempts} attempt(s) "
+            + "— installed packages from it are NOT reconciled this boot. Recorded as PENDING on {Ledger}; "
+            + "{Drain}. Platform admins have been notified.",
+            name, url, attempts, LedgerPath, DeferralDrain(safetyNetInterval));
+    }
+
+    /// <summary>
     /// The boot read is over and the reconcile did not run: record it as pending on the ledger and
     /// tell platform admins — ONE bell notification anchored under <c>Admin</c> (RLS scopes it to
     /// them), the same surface a degraded boot uses. Emits once; never throws.
@@ -1107,11 +1143,7 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
         var cause = fault is FeedReadExhaustedException { InnerException: { } inner } ? inner : fault;
         var safetyNet = (hub.ServiceProvider.GetService<PluginCatalogOptions>() ?? new PluginCatalogOptions())
             .ReconcileSafetyNetInterval;
-        logger.Log(DeferralLogLevel(safetyNet, ShouldRetryFeedRead(cause)), cause,
-            "[RegistryUpdate] could not read the package feed of {Name} ({Url}) after {Attempts} attempt(s) "
-            + "— installed packages from it are NOT reconciled this boot. Recorded as PENDING on {Ledger}; "
-            + "{Drain}. Platform admins have been notified.",
-            name, registry.Url, attempts, LedgerPath, DeferralDrain(safetyNet));
+        LogDeferral(logger, name, registry.Url, attempts, cause, safetyNet);
 
         Mark(registry, entry => entry with
         {
