@@ -124,10 +124,12 @@ public class ABoundTextOrGridThatGaveUpIsOpenedAgainTest : HubTestBase
         answer.OnNext("fresh");
         await contents.Should().Within(10.Seconds()).Match(t => t.Contains("fresh"));
 
-        var between = await contents.SkipWhile(t => !t.Contains("earlier")).TakeUntil(t => t.Contains("fresh")).ToList();
+        var between = await contents.SkipWhile(t => !t.Contains("earlier")).TakeUntil(t => t.Contains("fresh")).ToList()
+            .Await(TestContext.Current.CancellationToken);
         between.Should().OnlyContain(t => t.Contains("earlier") || t.Contains("fresh"),
             "what is shown stays, and the loading text is not written over it");
-        var said = await notices.TakeUntil(Observable.Timer(TimeSpan.FromMilliseconds(200))).ToList();
+        var said = await notices.TakeUntil(Observable.Timer(TimeSpan.FromMilliseconds(200))).ToList()
+            .Await(TestContext.Current.CancellationToken);
         said.Should().NotContain(t => t.Contains(Reconnecting) || t.Contains(Failed));
     }
 
