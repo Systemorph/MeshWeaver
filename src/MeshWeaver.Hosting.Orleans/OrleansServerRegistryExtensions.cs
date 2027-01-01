@@ -145,6 +145,8 @@ public static class OrleansServerRegistryExtensions
             // IClusterMembershipFeed and OrleansRoutingService.AttachPodHub. Absent on a client or
             // a monolith, where membership cannot change under this process at all.
             services.TryAddSingleton<IClusterMembershipFeed, OrleansClusterMembershipFeed>();
+            // What a pod-hub claim is checked against after a refused answer (#10488). See IPodHubDirectory.
+            services.TryAddSingleton<IPodHubDirectory, PodHubDirectory>();
             // #6865: the cluster-wide DRAIN signal membership cannot give (a draining pod stays
             // Active). The roster is what MessageHubGrain's singleton hand-off reads so it never picks
             // a draining peer; the announcer is how a draining silo fills its peers' rosters.
