@@ -108,7 +108,11 @@ public static class DataPathViews
         // The loading line is the first value of the SAME subscription that later carries the
         // data, so it can never overwrite a value that arrived first.
         var projection = OpenData(host, localPath) is { } data
-            ? data.CombineLatest(showFullStream, (value, state) =>
+            // A new open asks the workspace again: the stream object of the first one has ended.
+            ? host.ReopenFeed(data, ctx.Area, viewId,
+                    () => host.UpdateData(viewId, DataViewModel.Message(host.ReconnectingMarkdown())),
+                    () => OpenData(host, localPath) ?? data)
+                .CombineLatest(showFullStream, (value, state) =>
                     Project(value, state?.ShowFull ?? false, options, noData,
                         lines => host.Localize("data.loadAll", lines)))
                 .DistinctUntilChanged()
