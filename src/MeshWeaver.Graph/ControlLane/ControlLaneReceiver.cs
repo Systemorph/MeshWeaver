@@ -331,7 +331,7 @@ public sealed class ControlLaneReceiver : IDisposable
         IMessageHub execution, string requestId, string? status, ControlLanePlan? plan, string line)
     {
         var cache = execution.ServiceProvider.GetRequiredService<IMeshNodeStreamCache>();
-        return SpaceDeletion.AsSystem(execution, () => cache.Update(ControlLaneAdmission.LedgerPath(requestId), node =>
+        return SpaceDeletion.AsSystem(execution, () => cache.UpdateAtomic(ControlLaneAdmission.LedgerPath(requestId), node =>
             {
                 var record = node.ContentAs<ControlLaneRecord>(execution.JsonSerializerOptions);
                 return record is null

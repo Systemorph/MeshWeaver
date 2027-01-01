@@ -152,8 +152,9 @@ public sealed class RegistrationKeyService(
         return Observable.Defer(() =>
         {
             var disposable = accessService.ImpersonateAsSystem();
+            // UpdateAtomic: a use is counted on the newest state, also when another write overtook it (#9206).
             return hub.GetWorkspace().GetMeshNodeStream(keyPath)
-                .Update(current => current with
+                .UpdateAtomic(current => current with
                 {
                     Content = Content<RegistrationKey>(current) is { } key
                         ? key with

@@ -104,9 +104,11 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
     private async Task<T> Answer<T>(IObservable<T> signal, CancellationToken ct = default) =>
         (await signal.Take(1).ObserveCompletion(ex => Output.WriteLine($"late fault: {ex.Message}"), ct))!;
 
-    private Task<Notification<MeshNode>> Save(string path, Func<MeshNode, MeshNode> change) =>
+    private Task<Notification<MeshNode>> Save(string path, Func<MeshNode, MeshNode> change, bool allOrNothing = false) =>
         Answer(Mesh.ServiceProvider.GetRequiredService<AccessService>()
-            .RunAsSystem(() => Mesh.GetWorkspace().GetMeshNodeStream(path).Update(change))
+            .RunAsSystem(() => Mesh.GetWorkspace().GetMeshNodeStream(path) is var node && allOrNothing
+                ? node.UpdateAtomic(change)
+                : node.Update(change))
             .Take(1).Materialize());
 
     private static Func<MeshNode, MeshNode> Name(string name) => n => n with { Name = name };
@@ -322,10 +324,10 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
 
     /// <summary>One write as the queue starts it, with a place in the order that the test chooses.</summary>
     private Task<Notification<MeshNode>> SaveInOrder(string path, QueuedWriteOrder order,
-        Func<MeshNode, MeshNode> change, MeshNode? handedBase = null) =>
+        Func<MeshNode, MeshNode> change, MeshNode? handedBase = null, bool allOrNothing = false) =>
         Answer(Mesh.ServiceProvider.GetRequiredService<AccessService>()
             .RunAsSystem(() => new MeshNodeStreamHandle(Mesh.GetWorkspace(), path, cache: null, bypassCache: true)
-                .UpdateQueued(change, handedBase, order: order))
+                .UpdateQueued(change, handedBase, allOrNothing: allOrNothing, order: order))
             .Take(1).Materialize());
 
     /// <summary>
@@ -430,6 +432,87 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
     }
 
     /// <summary>
+    /// A line is added, its owner goes away before the line is stored, and a later line is saved before the
+    /// first one is repeated. <c>UpdateAtomic</c> says that the update may be run again on newer state: both
+    /// lines are there, once each. An ordinary update cannot be told from one that puts an old value back,
+    /// so it is refused.
+    /// </summary>
+    [Theory(Timeout = 120_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnOvertakenAddition_IsRunAgain_OnlyWhenItSaysSo(bool mayRunAgain)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var path = await NewLog(ct);
+        var flush = _held[path] = new HeldFlush();
+        var refused = StoreRefuses(path); // the owner saves its state by itself too
+        var overtaken = false;
+        var earlier = new AsyncSubject<bool>();
+        var first = SaveInOrder(path, new QueuedWriteOrder(() => Volatile.Read(ref overtaken), earlier, DateTimeOffset.UtcNow),
+            Line("one"), allOrNothing: mayRunAgain);
+        await Reached(flush, ct);
+        await EndTheOwner(path, ct);
+        refused.Dispose();
+        // Added at the owner itself: this process may still show the first line, and would bring it back.
+        (await Owned(path)).Should().NotBeNull("CONTROL: the owner is loaded again");
+        await Answer(Mesh.ServiceProvider.GetRequiredService<AccessService>().RunAsSystem(() =>
+            Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never)!.GetWorkspace().GetMeshNodeStream()
+                .Update(Line("two"))), ct);
+        await Observable.Timer(TimeSpan.Zero, TimeSpan.FromMilliseconds(100))
+            .Select(_ => Observable.FromAsync(() => StoredLines(path))).Concat()
+            .Should().Within(TestTimeouts.Convergence).Match(lines => lines is ["two"],
+                "CONTROL: the later line is stored, the first one went with its owner", ct);
+        first.IsCompleted.Should().BeFalse("CONTROL: the first save has no answer yet");
+        Volatile.Write(ref overtaken, true);
+        earlier.OnNext(true);
+        earlier.OnCompleted();
+        var answer = await first.WaitAsync(TodaysLimit, ct);
+        if (mayRunAgain)
+            answer.Kind.Should().Be(NotificationKind.OnNext, answer.Exception?.Message ?? "it is run again");
+        else
+            ShouldNotBeRepeated(answer);
+        (await StoredLines(path)).Should().Equal(mayRunAgain ? ["two", "one"] : new[] { "two" });
+    }
+
+    /// <summary>The same through the queue: the later line is saved while the first one has no answer, and the
+    /// first one is repeated after it. Both are there once, and the first writer is told "saved".</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task TwoAdditionsThatMayRunAgain_AreBothSaved_WhenTheFirstIsRepeated()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var path = await NewLog(ct);
+        var flush = _held[path] = new HeldFlush();
+        var first = Save(path, Line("one"), allOrNothing: true);
+        var second = Save(path, Line("two"), allOrNothing: true);
+        await Reached(flush, ct);
+        (await second.WaitAsync(TodaysLimit, ct)).Kind.Should().Be(NotificationKind.OnNext, "CONTROL: the queue went on");
+        first.IsCompleted.Should().BeFalse("CONTROL: the first save has no answer yet");
+        flush.End(new ObjectDisposedException("owner"));
+        var answer = await first.WaitAsync(TodaysLimit, ct);
+        answer.Kind.Should().Be(NotificationKind.OnNext, answer.Exception?.Message ?? "its line is there");
+        (await StoredLines(path)).Should().Equal("one", "two");
+    }
+
+    private async Task<string> NewLog(CancellationToken ct)
+    {
+        var path = $"{TestPartition}/log-{Guid.NewGuid().ToString("N")[..8]}";
+        await NodeFactory.CreateNode(MeshNode.FromPath(path) with
+        {
+            Name = "log", NodeType = "Markdown", State = MeshNodeState.Active, Content = new ActivityLog("test"),
+        }).Should().Within(TestTimeouts.Convergence).Emit("the log", ct);
+        return path;
+    }
+
+    /// <summary>Adds a line, unless it is there: the text is its id.</summary>
+    private Func<MeshNode, MeshNode> Line(string text) => n =>
+        n.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)! is var log && log.Messages.Any(m => m.Message == text)
+            ? n
+            : n with { Content = log.Append([new LogMessage(text, LogLevel.Information)]) };
+
+    private async Task<string[]> StoredLines(string path) =>
+        (await Stored(path))!.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Messages.Select(m => m.Message).ToArray();
+
+    /// <summary>
     /// Two lines are added and their owner goes away before either save was answered: both are in the log
     /// afterwards. The first save may end with an error although its line is there, because the log's line
     /// count has moved on. A line can be there twice: the store already held it, or the owner kept the line
@@ -441,21 +524,17 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
     public async Task TwoAddedLines_AreBothKept_WhenTheirOwnerGoesAway(bool stateIsLost)
     {
         var ct = TestContext.Current.CancellationToken;
-        var path = $"{TestPartition}/log-{Guid.NewGuid().ToString("N")[..8]}";
-        await NodeFactory.CreateNode(MeshNode.FromPath(path) with
-        {
-            Name = "log", NodeType = "Markdown", State = MeshNodeState.Active, Content = new ActivityLog("test"),
-        }).Should().Within(TestTimeouts.Convergence).Emit("the log", ct);
+        var path = await NewLog(ct);
         var created = (await Stored(path))!.Version;
         var flush = _held[path] = new HeldFlush { All = true };
         using var refused = stateIsLost ? StoreRefuses(path) : null;
-        Func<MeshNode, MeshNode> Line(string text) => n => n with
+        Func<MeshNode, MeshNode> AnyLine(string text) => n => n with
         {
             Content = n.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Append([new LogMessage(text, LogLevel.Information)])
         };
-        var first = Save(path, Line("one"));
+        var first = Save(path, AnyLine("one"));
         await Reached(flush, ct);
-        var second = Save(path, Line("two"));
+        var second = Save(path, AnyLine("two"));
         (await AnsweredWithin(second, PastTheQueueBound, ct)).Should().BeFalse("CONTROL: neither is stored");
         first.IsCompleted.Should().BeFalse("CONTROL: neither is stored");
         flush.All = false;
@@ -465,7 +544,6 @@ public class ASaveQueuedBehindASlowSaveTest(ITestOutputHelper output) : Monolith
         var answers = new[] { await first.WaitAsync(TodaysLimit, ct), await second.WaitAsync(TodaysLimit, ct) };
         answers[1].Kind.Should().Be(NotificationKind.OnNext, answers[1].Exception?.Message ?? "nothing newer than the second line was saved");
         Output.WriteLine($"answers: {answers[0].Kind}, {answers[1].Kind}; stored version {(await Stored(path))!.Version}");
-        var lines = (await Stored(path))!.ContentAs<ActivityLog>(Mesh.JsonSerializerOptions)!.Messages.Select(m => m.Message).ToArray();
-        lines.Distinct().Order().Should().Equal("one", "two");
+        (await StoredLines(path)).Distinct().Order().Should().Equal("one", "two");
     }
 }

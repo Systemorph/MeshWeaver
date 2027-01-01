@@ -846,7 +846,8 @@ public sealed class ModuleReloadAgent
             SwapFailure = swapFailure,
         };
         return access.RunAsSystem(() => meshHub.GetMeshNodeStream(path)
-                .Update<ModuleReloadRequest>(current => current with { Replicas = current.Replicas.SetItem(process, report) }))
+                // Under its own key, so it may be added again on newer state (#9206).
+                .UpdateAtomic<ModuleReloadRequest>(current => current with { Replicas = current.Replicas.SetItem(process, report) }))
             .Take(1)
             .Select(_ => Unit.Default);
     }

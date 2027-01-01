@@ -3781,8 +3781,9 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                             // base. Only field-merge Updates retry; the caller's Result stays untouched
                             // until the retried attempt settles (same ReplaySubject rides along).
                             if (ShouldRetryConflict(ex, req.FullNode is not null, req.Attempt, MaxConflictRetries)
-                                // Run again after a later write, it would replace that one (#9206).
-                                && !order.Overtaken()
+                                // Run again after a later write, it would replace that one (#9206) —
+                                // unless it is an all-or-nothing update, whose own guard decides again.
+                                && (req.AllOrNothing || !order.Overtaken())
                                 && System.Threading.Volatile.Read(ref _disposed) == 0)
                             {
                                 var retry = req with { Attempt = req.Attempt + 1, EnteredAt = DateTimeOffset.UtcNow };
@@ -3805,7 +3806,7 @@ internal sealed class MeshNodeStreamCache : IMeshNodeStreamCache, IDisposable
                                         // A retired owner's already-failed write must never reappear on
                                         // a replacement queue after its caller has received a terminal.
                                         if (System.Threading.Volatile.Read(ref _disposed) == 0
-                                            && queue.IsLive && !order.Overtaken())
+                                            && queue.IsLive && (req.AllOrNothing || !order.Overtaken()))
                                         {
                                             // The timer's thread carries no identity (issue #919).
                                             using var retryScope = retry.Caller is not null && accessService is not null

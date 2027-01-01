@@ -1512,6 +1512,10 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
     /// <para><see cref="Update(Func{MeshNode, MeshNode})"/> keeps the fields that did not conflict,
     /// which is what independent edits want (<see cref="PatchDataRequest.AllOrNothing"/>). The lambda
     /// must carry the guard: return the node unchanged when the transition no longer applies.</para>
+    /// <para>Use it as well for an update that ADDS something (a list entry, a queued job, a count). It is
+    /// run again even when a later write of the same queue was applied first, where <c>Update</c> ends with
+    /// a conflict so that an earlier value cannot replace a later one (#9206). Give the entry an id made
+    /// before the call and add it only if it is missing.</para>
     /// <para>On the hub that OWNS the node both forms are the same write: the lambda runs on
     /// the current node inside the commit turn, and its result is committed whole. There is no patch and
     /// no base to conflict with, so nothing can land in part.</para>
@@ -1537,6 +1541,19 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             var updated = update(content);
             return ReferenceEquals(content, updated) ? node : node with { Content = updated };
         });
+    }
+
+    /// <summary>
+    /// The typed form of <see cref="UpdateAtomic(Func{MeshNode, MeshNode})"/> for a node that may not carry
+    /// content yet, with the contract of <see cref="Update{TContent}(Func{MeshNode, TContent, MeshNode})"/>.
+    /// </summary>
+    /// <typeparam name="TContent">The content type the caller knows this node carries.</typeparam>
+    /// <param name="update">Receives the node and its content, <c>null</c> only when it has none.</param>
+    public IObservable<MeshNode> UpdateAtomic<TContent>(Func<MeshNode, TContent?, MeshNode> update)
+        where TContent : class
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        return UpdateAtomic(node => update(node, ResolveContent<TContent>(node)));
     }
 
     /// <summary>
@@ -2549,7 +2566,9 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // #9206: read AFTER `current`. Not overtaken now means `current` cannot hold a
                             // later write of this queue, so the owner's merge guard still protects one that
                             // starts from here on.
-                            var overtaken = isRepeat && order?.Overtaken() == true;
+                            // An all-or-nothing update carries its own guard, so it decides again on `current`
+                            // even then: an entry it adds would otherwise be lost.
+                            var overtaken = isRepeat && !allOrNothing && order?.Overtaken() == true;
                             if (overtaken && sent is null
                                 // What it asks for is in place: nothing to repeat, the owner confirms it below.
                                 && !PostsNothing(current, update(current), _workspace.Hub.JsonSerializerOptions))
