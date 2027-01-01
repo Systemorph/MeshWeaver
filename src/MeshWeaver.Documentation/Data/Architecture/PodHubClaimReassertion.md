@@ -582,9 +582,16 @@ the routers' question (#10443) all end in this same call.
 itself who holds the entry (`IPodHubDirectory`, which does not use the cache).
 
 - The directory names this silo: the claim is fine and nothing is touched.
-- It names nobody, or another silo: the owner ends its own activation and claims anew, which creates and
+- It names nobody, or another silo, on two reads 3 s apart (`LostEntryConfirmation`): the owner ends its own activation and claims anew, which creates and
   registers a new one. No other process could reach the old one through the directory, and it holds no state.
 - The directory cannot be asked: one Warning, and the claim stays as it is until the next refusal.
+
+**Why two reads.** While a hand-over is in flight the entry is missing for a moment, and refusals are most
+likely just then. Orleans' `LookupAsync` reads its table at once; the hand-over waits in a queue of its own
+(`GrainDirectoryHandoffManager`), and the lookup does not wait for it.
+
+The reads are bounded by the throttle on refused answers: one round per address every 5 s
+(`RefusedReplyReclaimCooldown`), so at most two reads in that time, however many refusals arrive.
 
 Bound: at most one renewal per address every 30 s (`RenewalCooldown`). Log: one Warning when it renews, one
 when the claim was made anew.

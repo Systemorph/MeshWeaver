@@ -575,6 +575,14 @@ public class OrleansRoutingService : IRoutingService, IDisposable
     /// </summary>
     private const long RefusedReplyClaim = -1L;
 
+    /// <summary>
+    /// The time between the two directory reads that must both fail to name this silo before its claim is
+    /// renewed (#10488). Shorter than <see cref="RefusedReplyReclaimCooldown"/>: a newer refusal replaces the
+    /// round, and with a longer wait a steady stream of refusals would replace every round before its second
+    /// read. That cool-down also bounds the reads: one round, so at most two reads, per address and cool-down.
+    /// </summary>
+    internal static readonly TimeSpan LostEntryConfirmation = TimeSpan.FromSeconds(3);
+
     /// <summary>At most one renewal of a claim per this interval, so refusals cannot turn it into churn.</summary>
     internal static readonly TimeSpan RenewalCooldown = TimeSpan.FromSeconds(30);
 
@@ -2267,9 +2275,15 @@ public class OrleansRoutingService : IRoutingService, IDisposable
             var grain = GrainWhileRunning<IPodHubGrain>(addressPath);
             if (directory is null || here is null || grain is null)
                 return Observable.Return(true);
-            return directory.HolderOf(grain.GetGrainId())
+            IObservable<bool> NamesThisSilo() => Observable.Defer(() => directory.HolderOf(grain.GetGrainId()))
                 .Take(1)
-                .Select(holder => here.Equals(holder))
+                .Select(holder => here.Equals(holder));
+            // A hand-over in flight looks the same for a moment, and Orleans' lookup does not wait for it.
+            // So only a second read that does not name this silo either counts as a loss.
+            return NamesThisSilo()
+                .SelectMany(named => named
+                    ? Observable.Return(true)
+                    : Observable.Timer(LostEntryConfirmation, Scheduler.Default).SelectMany(_ => NamesThisSilo()))
                 .Catch<bool, Exception>(ex =>
                 {
                     // Not known is not "lost": the claim stays, and the next refusal asks again.
