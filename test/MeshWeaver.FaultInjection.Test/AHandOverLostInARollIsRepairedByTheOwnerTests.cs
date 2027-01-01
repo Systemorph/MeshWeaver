@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
@@ -13,7 +14,9 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Orleans;
+using Orleans.Configuration;
 using Orleans.Runtime;
 using Xunit;
 
@@ -39,7 +42,6 @@ public class AHandOverLostInARollIsRepairedByTheOwnerTest(AHandOverLostInARollIs
     : IClassFixture<AHandOverLostInARollIsRepairedByTheOwnerTest.Cluster>
 {
     private const int Owner = 0;
-    private const int Hubs = 200;
 
     [Fact(Timeout = 240_000)]
     public async Task TheHubIsReachableAgain_WithoutAFurtherMembershipChange()
@@ -51,54 +53,46 @@ public class AHandOverLostInARollIsRepairedByTheOwnerTest(AHandOverLostInARollIs
         var factory = mesh.Silo(Owner).GetRequiredService<IGrainFactory>();
         var received = new Subject<Address>();
         var registrations = new List<IDisposable>();
-        var hubs = new List<(Address Address, GrainId Grain, SiloAddress? Holder)>();
         try
         {
-            // Many hubs, because the new silo's place on the ring is known only once it has joined.
-            for (var i = 0; i < Hubs; i++)
-            {
-                var address = new Address(OrleansTestMeshExtensions.SiloHostedStreamRoutedType, $"roll-{Guid.NewGuid():N}");
-                registrations.Add(routing.RegisterStream(address, (d, _) =>
-                {
-                    if (d.Message is PingResponse or RawJson)
-                        received.OnNext(address);
-                    return Observable.Return(d.Processed());
-                }));
-                await (routing.PodHubClaimSettled(address) ?? Observable.Return(Unit.Default))
-                    .Take(1).Should().Within(TestTimeouts.Convergence).Emit("the claim lands", ct);
-                var grain = factory.GetGrain<IPodHubGrain>(address.ToString()).GetGrainId();
-                hubs.Add((address, grain, PodHubRoles.DirectoryPartition(mesh, Owner, grain).Owner));
-            }
-
-            var addresses = Enumerable.Range(0, 3)
+            var silos = Enumerable.Range(0, 3)
                 .Select(i => mesh.Silo(i).GetRequiredService<ILocalSiloDetails>().SiloAddress).ToArray();
-            foreach (var silo in new[] { 1, 2 })
-                await HoldHandOvers(silo);
 
-            // Join silos until one takes over entries that silo 1 or 2 holds, and not the owner's.
-            (Address Address, GrainId Grain, SiloAddress? Holder)[] moved = [];
-            var holder = -1;
-            for (var attempt = 0; attempt < 5 && holder < 0; attempt++)
+            // A hub whose entry silo 1 or 2 holds. Of many names, the one furthest behind its holder on the
+            // ring, because the new silo has to be placed between the two.
+            var (hub, grain, holder) = Enumerable.Range(0, 1000)
+                .Select(_ => new Address(OrleansTestMeshExtensions.SiloHostedStreamRoutedType, $"roll-{Guid.NewGuid():N}"))
+                .Select(a => (Address: a, Grain: factory.GetGrain<IPodHubGrain>(a.ToString()).GetGrainId()))
+                .Select(h => (h.Address, h.Grain, Holder: Array.IndexOf(silos, PodHubRoles.DirectoryPartition(mesh, Owner, h.Grain).Owner)))
+                .Where(h => h.Holder is 1 or 2)
+                .MaxBy(h => (long)Position(h.Grain) - silos[h.Holder].GetConsistentHashCode());
+            holder.Should().BePositive("silo 1 and silo 2 hold a part of the ring");
+
+            registrations.Add(routing.RegisterStream(hub, (d, _) =>
             {
-                var joined = (await mesh.Cluster.StartAdditionalSiloAsync()).SiloAddress;
-                await PodHubRoles.SeesStatus(mesh, Owner, joined, SiloStatus.Active)
-                    .Should().Within(TestTimeouts.CrossSilo).Emit("the owner sees the new silo", ct);
+                if (d.Message is PingResponse or RawJson)
+                    received.OnNext(hub);
+                return Observable.Return(d.Processed());
+            }));
+            await (routing.PodHubClaimSettled(hub) ?? Observable.Return(Unit.Default))
+                .Take(1).Should().Within(TestTimeouts.Convergence).Emit("the claim lands", ct);
+            await HoldHandOvers(holder);
+
+            // A silo's hash is its place on the ring, and it takes the part from there to the next silo. Left
+            // to chance, that part can be too small to hold any hub (#10522), so the place is chosen: between
+            // the holder and the hub.
+            mesh.PlaceNextSilo(silos[holder].GetConsistentHashCode(), Position(grain));
+            var joined = (await mesh.Cluster.StartAdditionalSiloAsync()).SiloAddress;
+            foreach (var silo in new[] { Owner, holder })
                 await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L)
-                    .Where(_ => hubs.Any(h => joined.Equals(PodHubRoles.DirectoryPartition(mesh, Owner, h.Grain).Owner)))
-                    .Take(1).Should().Within(TestTimeouts.CrossSilo).Emit("the new silo takes a part of the ring", ct);
-                moved = hubs.Where(h => joined.Equals(PodHubRoles.DirectoryPartition(mesh, Owner, h.Grain).Owner)
-                                        && (addresses[1].Equals(h.Holder) || addresses[2].Equals(h.Holder))).ToArray();
-                if (moved.Length > 0)
-                    holder = Array.IndexOf(addresses, moved[0].Holder);
-            }
-            holder.Should().BePositive("a joining silo must have taken entries over from silo 1 or 2");
+                    .Where(_ => joined.Equals(PodHubRoles.DirectoryPartition(mesh, silo, grain).Owner))
+                    .Take(1).Should().Within(TestTimeouts.CrossSilo).Emit($"silo {silo} sees the new silo take the hub's entry over", ct);
 
             await mesh.Drain(holder).WaitAsync(TestTimeouts.CrossSilo, ct);
-            await PodHubRoles.SeesStatus(mesh, Owner, addresses[holder], SiloStatus.Dead)
+            await PodHubRoles.SeesStatus(mesh, Owner, silos[holder], SiloStatus.Dead)
                 .Should().Within(TestTimeouts.CrossSilo).Emit("the owner has seen the old holder leave", ct);
 
             // The hub asks a responder on the remaining silo and never gets an answer: the incident.
-            var hub = moved[0].Address;
             var other = holder == 1 ? 2 : 1;
             var responderRouting = (OrleansRoutingService)mesh.Hub(other).ServiceProvider.GetRequiredService<IRoutingService>();
             var responder = new Address(OrleansTestMeshExtensions.SiloHostedStreamRoutedType, $"answer-{Guid.NewGuid():N}");
@@ -140,6 +134,9 @@ public class AHandOverLostInARollIsRepairedByTheOwnerTest(AHandOverLostInARollIs
         }
     }
 
+    /// <summary>Where the grain's entry lies on the ring: the silo with the nearest hash at or below it holds it.</summary>
+    private static int Position(GrainId grain) => unchecked((int)grain.GetUniformHashCode());
+
     /// <summary>Takes the lock under which silo <paramref name="silo"/>'s directory runs its hand-overs, for good.</summary>
     private async Task HoldHandOvers(int silo)
     {
@@ -162,6 +159,20 @@ public class AHandOverLostInARollIsRepairedByTheOwnerTest(AHandOverLostInARollIs
     /// <summary>Three silos on production's directory, no memory stream.</summary>
     public class Cluster : FaultInjectionCluster
     {
+        private (int After, int UpTo)? place;
+
+        /// <summary>The silo that joins next gets a hash above <paramref name="after"/>, at most <paramref name="upTo"/>.</summary>
+        public void PlaceNextSilo(int after, int upTo) => place = (after, upTo);
+
+        /// <inheritdoc />
+        protected override void ConfigureSiloServices(string siloName, IServiceCollection services)
+        {
+            if (place is { } range)
+                services.AddSingleton<ILocalSiloDetails>(sp => new PlacedSilo(siloName,
+                    sp.GetRequiredService<IOptions<ClusterOptions>>().Value.ClusterId,
+                    sp.GetRequiredService<IOptions<EndpointOptions>>().Value, range));
+        }
+
         /// <inheritdoc />
         protected override int SiloCount => 3;
 
@@ -170,5 +181,23 @@ public class AHandOverLostInARollIsRepairedByTheOwnerTest(AHandOverLostInARollIs
 
         /// <inheritdoc />
         protected override bool UsesDistributedGrainDirectory => false;
+    }
+
+    /// <summary>
+    /// A silo's own address, with a generation that gives it a hash in <paramref name="range"/>. Its port is new to
+    /// the cluster, so any generation is valid.
+    /// </summary>
+    private sealed class PlacedSilo(string name, string clusterId, EndpointOptions endpoint, (int After, int UpTo) range)
+        : ILocalSiloDetails
+    {
+        public string Name => name;
+        public string ClusterId => clusterId;
+        public string DnsHostName => Dns.GetHostName();
+
+        public SiloAddress SiloAddress { get; } = Enumerable.Range(SiloAddress.AllocateNewGeneration(), 50_000_000)
+            .Select(generation => SiloAddress.New(endpoint.AdvertisedIPAddress, endpoint.SiloPort, generation))
+            .First(a => a.GetConsistentHashCode() > range.After && a.GetConsistentHashCode() <= range.UpTo);
+
+        public SiloAddress GatewayAddress { get; } = SiloAddress.New(endpoint.AdvertisedIPAddress, endpoint.GatewayPort, 0);
     }
 }
