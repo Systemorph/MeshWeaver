@@ -2,6 +2,7 @@
 """Which commit does a reconcile deliver? The newest state its line REALLY had that CI vouched for.
 
     python3 .github/scripts/cd-target.py --line main
+    python3 .github/scripts/cd-target.py --check SHA      # only that commit's required check
     python3 .github/scripts/cd-target.py --self-test
 
 WHY (MeshWeaver#10114)
@@ -23,9 +24,18 @@ HELD: `held_minutes` is how long the OLDEST commit passed over has been waiting 
 green). At HELD_AFTER minutes it is a warning here, and `delivery-verdict` turns a run red that
 published nothing. A check needs about 15 minutes, so two hours without one is a standstill, not a queue.
 
-An unreadable commit or check is an ERROR (exit 1), never "not green": the answer decides what ships.
+WHERE THE CHECK IS READ (MeshWeaver#10511)
+------------------------------------------
+From the Build-and-Test runs of that commit, each asked through its own check suite. Never from
+`commits/<sha>/check-runs`: that listing covers only the 1,000 most recent check suites of a commit (GitHub
+documents the limit and does not say when it bites). Every scheduled run adds a suite to the line's tip,
+about 26 an hour here, so on a tip that stays the tip for some 38 hours the green check drops out and reads
+as "never ran". Measured 2027-01-01: 1,248 suites on the tip, its check green for 43 hours, listing empty.
 
-OUTPUT: reason lines, then `sha=`, `tip=`, `held_minutes=`.
+An unreadable or incomplete answer is an ERROR (exit 1), never "not green" and never green: the answer
+decides what ships. A commit with no Build-and-Test run, or whose run has no such job yet, is `absent`.
+
+OUTPUT: reason lines, then `sha=`, `tip=`, `held_minutes=`; with `--check`, `status=` and `conclusion=`.
 """
 from __future__ import annotations
 
@@ -40,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghrest  # noqa: E402
 
 CHECK = "Consolidate test results"
+WORKFLOW = "dotnet-test.yml"                 # the workflow whose job CHECK is
 WINDOW = 40
 HELD_AFTER = 120
 
@@ -98,6 +109,29 @@ def latest_check(payload: dict) -> tuple[str, str]:
     return last.get("status") or "absent", last.get("conclusion") or "none"
 
 
+def whole(payload: dict, key: str) -> list[dict]:
+    """The items of a listing that holds all of them; a page that holds fewer is not an answer."""
+    items = payload[key]
+    if len(items) < payload["total_count"]:
+        raise ValueError(f"the listing holds {len(items)} of {payload['total_count']} {key}")
+    return items
+
+
+def required_check(repo: str, sha: str, read: Callable[[str], dict]) -> tuple[str, str]:
+    """(status, conclusion) of the newest CHECK that a WORKFLOW run of `sha` produced."""
+    found: list[dict] = []
+    for run in whole(read(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?head_sha={sha}&per_page=100"), "workflow_runs"):
+        suite = f"repos/{repo}/check-suites/{run['check_suite_id']}/check-runs"
+        found += whole(read(f"{suite}?per_page=100&check_name={CHECK.replace(' ', '%20')}"), "check_runs")
+    return latest_check({"check_runs": found})
+
+
+def target(repo: str, line: str, read: Callable[[str], dict], now: float,
+           say: Callable[[str], None] = lambda _: None) -> Choice:
+    return choose(read(f"repos/{repo}/commits/{line}")["sha"], lambda s: read_commit(read(f"repos/{repo}/commits/{s}")),
+                  lambda s: required_check(repo, s, read), now, say)
+
+
 def read_commit(payload: dict) -> Commit:
     stamp = datetime.datetime.fromisoformat(payload["commit"]["committer"]["date"].replace("Z", "+00:00"))
     parents = payload["parents"]
@@ -148,6 +182,45 @@ def self_test() -> int:
     check("the latest run of the required check counts, and no other check", latest_check({"check_runs": runs}), ok)
     check("no such check is absent, not green", latest_check({"check_runs": runs[2:]}), ("absent", "none"))
 
+    # #10511: GitHub as it answered for the quiet tip. Its check is green, and the commit's own listing of
+    # check runs no longer holds it. `suites` is the check runs of each Build-and-Test run of the tip.
+    def github(suites: list[list[dict]], runs_total: int | None = None, checks_total: int | None = None) -> Callable[[str], dict]:
+        def read(path: str) -> dict:
+            path = path.removeprefix("repos/o/r/")
+            if path.startswith("commits/") and "/check-runs" in path:
+                return {"total_count": 0, "check_runs": []}
+            if path.startswith("commits/"):
+                return {"sha": "4a10d8e", "parents": [], "commit": {"committer": {"date": "2026-12-30T22:50:17Z"}}}
+            if path.startswith(f"actions/workflows/{WORKFLOW}/runs?head_sha=4a10d8e&"):
+                return {"total_count": len(suites) if runs_total is None else runs_total,
+                        "workflow_runs": [{"check_suite_id": i} for i in range(len(suites))]}
+            if path.startswith("check-suites/"):
+                listed = suites[int(path.split("/")[1])]
+                return {"total_count": len(listed) if checks_total is None else checks_total, "check_runs": listed}
+            raise AssertionError(f"unexpected read {path}")
+        return read
+
+    def refused(read: Callable[[str], dict]) -> str:
+        try:
+            return f"answered {required_check('o/r', '4a10d8e', read)}"
+        except ValueError:
+            return "refused"
+
+    failed, passed = runs[:1], runs[1:2]
+    late = datetime.datetime(2027, 1, 1, 18, 0, tzinfo=datetime.timezone.utc).timestamp()
+    got = target("o/r", "main", github([passed]), late)
+    check("a tip that was quiet for 43 hours is still green, and nothing is held", (got.sha, got.green, got.held_minutes), ("4a10d8e", True, 0))
+    got = target("o/r", "main", github([failed]), late)
+    check("...a red one is still held", (got.green, got.held_minutes), (False, 2589))
+    for name, suites, want in (("the newest check decides across runs: red, then green", [failed, passed], ok),
+                               ("...whichever run is listed first", [passed, failed], ok),
+                               ("a later red beats an earlier green", [passed, [dict(runs[0], started_at="2026-12-24T12:00:00Z")]], red),
+                               ("no Build-and-Test run at all is absent, not green", [], ("absent", "none")),
+                               ("a run without that job yet is absent, not green", [runs[2:], []], ("absent", "none"))):
+        check(name, required_check("o/r", "4a10d8e", github(suites)), want)
+    check("an incomplete list of runs is refused, although it shows a green check", refused(github([passed], runs_total=101)), "refused")
+    check("an incomplete list of checks is refused, although it shows a green check", refused(github([passed], checks_total=2)), "refused")
+
     def broken(_: str) -> tuple[str, str]:
         raise OSError("503")
     try:
@@ -161,22 +234,26 @@ def self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--line")
+    what = ap.add_mutually_exclusive_group()
+    what.add_argument("--line")
+    what.add_argument("--check", metavar="SHA")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
-    if not args.line:
-        ap.error("--line is required")
+    if not (args.line or args.check):
+        ap.error("--line or --check is required")
     repo = os.environ["GITHUB_REPOSITORY"]
-    # `check_name=` filters SERVER-side: a commit of this repository carries hundreds of check runs, and
-    # an unfiltered page of 100 answered "absent" for a green one (#4526).
-    name = CHECK.replace(" ", "%20")
+    if args.check:
+        try:
+            status, conclusion = required_check(repo, args.check, ghrest.gh_json)
+        except Exception as error:  # noqa: BLE001 - whatever failed, there is no answer to give
+            print(f"could not read the required check '{CHECK}' of {args.check} ({error})")
+            return 1
+        print(f"status={status}\nconclusion={conclusion}")
+        return 0
     try:
-        tip = ghrest.gh_json(f"repos/{repo}/commits/{args.line}")["sha"]
-        choice = choose(tip, lambda s: read_commit(ghrest.gh_json(f"repos/{repo}/commits/{s}")),
-                        lambda s: latest_check(ghrest.gh_json(f"repos/{repo}/commits/{s}/check-runs?per_page=100&check_name={name}")),
-                        time.time(), print)
+        choice = target(repo, args.line, ghrest.gh_json, time.time(), print)
     except Exception as error:  # noqa: BLE001 - whatever failed, there is no answer to give
         print(f"::error::could not read {args.line}'s own states and their required check ({error}); refusing to guess what to deliver")
         return 1

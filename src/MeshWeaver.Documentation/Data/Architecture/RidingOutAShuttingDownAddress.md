@@ -650,8 +650,9 @@ again by the same rules. What the page shows meanwhile:
 
 For this to work, a feed must read again when it is subscribed again. `GetMeshNodeStream` does. A stream
 object that has ended does not: it replays the same refusal, and after three replays the area shows the
-error. `BindMarkdown` and `BindGrid` have their own failure text and are not opened again. Pinned by
-`AFeedThatGaveUpIsOpenedAgainTest`.
+error. `BindMarkdown`, `BindGrid` and the `$Data` area do the same and write the reconnecting text into
+their own data slot. Pinned by `AFeedThatGaveUpIsOpenedAgainTest` and
+`ABoundTextOrGridThatGaveUpIsOpenedAgainTest`.
 
 ## 🚨 …and work it accepted BEFORE the stop is refused too (#7470)
 

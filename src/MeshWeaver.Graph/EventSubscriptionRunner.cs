@@ -97,6 +97,18 @@ public sealed class EventSubscriptionRunner(
     // unrelated Admin/EventSubscription write. Released when the check could not be completed, so a
     // later emission retries it.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> deletionChecked = new();
+    // Created subscriptions already looked up against current state, by subscription id, each with WHAT was
+    // looked up. The pending set re-emits on every write to ANY subscription — a repeating timer recording
+    // its next slot included — and without this every such write searched once per pending subscription.
+    // A subscription is looked up when it is first seen and again when its own trigger changes; a node
+    // created after that reaches it through the change feed and the trigger-node watch. Released when the
+    // lookup gave no complete answer, when the continuation failed, and when the watch it relies on was
+    // lost, so the next emission looks again. Pruned with the pending set.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TriggerMatch> lookedUp = new();
+
+    /// <summary>What a Created subscription's lookup searches for.</summary>
+    private readonly record struct TriggerMatch(string? NodeType, string? Field, string? Value);
+
     // Live listings, one per DISTINCT deletion scope of a pending exact-path Deleted subscription — its
     // parent's children, or the path itself for a top-level path (keyed by that scope's query, so bounded
     // by the number of scopes, not of subscriptions) — the change-feed-INDEPENDENT path for a delete, the
@@ -147,13 +159,16 @@ public sealed class EventSubscriptionRunner(
     /// production, where it is <c>GetMeshNodeOutcome</c> as system.</summary>
     internal Func<string, IObservable<NodeReadOutcome>>? ReadPathOverride { get; set; }
 
-    /// <summary>Test seam: opens the deletion catch-up listing (purpose <see cref="CatchUpPurpose"/>) and the
-    /// live deletion watch (<see cref="WatchPurpose"/>) as (purpose, query). Null in production, where each
-    /// is <c>IMeshService.Query</c> as system.</summary>
+    /// <summary>Test seam: opens the deletion catch-up listing (purpose <see cref="CatchUpPurpose"/>), the
+    /// live deletion watch (<see cref="WatchPurpose"/>), a Created subscription's lookup
+    /// (<see cref="LookupPurpose"/>) and the trigger-node watch (<see cref="TriggerWatchPurpose"/>) as
+    /// (purpose, query). Null in production, where each is <c>IMeshService.Query</c> as system.</summary>
     internal Func<string, string, IObservable<QueryResultChange<MeshNode>>>? OpenMeshQueryOverride { get; set; }
 
     internal const string CatchUpPurpose = "deletion-catch-up";
     internal const string WatchPurpose = "deletion-watch";
+    internal const string LookupPurpose = "created-lookup";
+    internal const string TriggerWatchPurpose = "trigger-node-watch";
 
     /// <summary>The outstanding subscriptions as the live query last listed them.</summary>
     internal IReadOnlyList<EventSubscription> PendingSnapshot
@@ -208,7 +223,8 @@ public sealed class EventSubscriptionRunner(
                     .ToList();
                 lock (gate) pending = list;
 
-                // Reconcile NodeChange/Created subscriptions against current state (catch missed triggers).
+                // Reconcile NodeChange/Created subscriptions against current state (catch missed triggers) —
+                // each once, not on every unrelated write to this list (see `lookedUp`).
                 foreach (var s in list.Where(s => IsTypeTrigger(s) && s.TriggerKind == MeshChangeKind.Created))
                     Reconcile(s);
 
@@ -266,6 +282,8 @@ public sealed class EventSubscriptionRunner(
                     executing.TryRemove(id, out _);
                 foreach (var id in deletionChecked.Keys.Where(id => !pendingIds.Contains(id)).ToList())
                     deletionChecked.TryRemove(id, out _);
+                foreach (var id in lookedUp.Keys.Where(id => !pendingIds.Contains(id)).ToList())
+                    lookedUp.TryRemove(id, out _);
                 // A confirm slot that FIRED is held until here, so no second proposal reads again while
                 // the Fired write round-trips. A slot still READING is left alone: it settles on its own
                 // (and the cold-start reconcile proposes before this list is warm).
@@ -353,29 +371,71 @@ public sealed class EventSubscriptionRunner(
         }, ex => logger?.LogWarning(ex, "Reading triggering node {Path} failed", e.Path));
     }
 
+    /// <summary>
+    /// Looks a Created subscription's trigger up in CURRENT state — the node may have been created before the
+    /// subscription was written, or while the runner was down. Once per subscription and trigger
+    /// (<see cref="lookedUp"/>); a call for one already looked up does nothing.
+    /// </summary>
     private void Reconcile(EventSubscription subscription)
+    {
+        var match = new TriggerMatch(subscription.TriggerNodeType, subscription.MatchField, subscription.MatchValue);
+        if (!lookedUp.TryAdd(subscription.Id, match)
+            && (!lookedUp.TryGetValue(subscription.Id, out var done)
+                || done == match
+                || !lookedUp.TryUpdate(subscription.Id, match, done)))
+            return;   // looked up already, or another emission just took it
+        // Pair-exact: a late failure never releases the lookup of a trigger edited meanwhile.
+        void Release() => lookedUp.TryRemove(new KeyValuePair<string, TriggerMatch>(subscription.Id, match));
+
+        // One-shot lookup via Query<T> (NOT the workspace GetQuery, which caches by id for the workspace
+        // lifetime — a per-subscription id would leak a registry entry each time). Take the initial
+        // snapshot and stop.
+        var answered = false;
+        OpenMeshQuery(LookupPurpose, LookupQuery(subscription))
+            .Where(c => c.ChangeType == QueryChangeType.Initial)
+            .Take(1)
+            .Subscribe(change =>
+            {
+                // The trigger was edited while this was in flight: the lookup of the new one decides.
+                if (lookedUp.TryGetValue(subscription.Id, out var current) && current != match)
+                {
+                    answered = true;
+                    return;
+                }
+                var node = (change.Items ?? []).FirstOrDefault(n => Matches(subscription, n));
+                // "Nobody yet" counts only when every provider answered.
+                answered = node is not null
+                           || (change.SilentProviders is not { Count: > 0 } && !change.SnapshotIncomplete);
+                if (node is not null)
+                    Execute(subscription, node);
+            }, ex =>
+            {
+                Release();
+                logger?.LogWarning(ex, "Reconcile query for subscription {Id} failed — released, so a later "
+                                       + "emission looks again", subscription.Id);
+            }, () =>
+            {
+                if (!answered)
+                    Release();
+            });
+    }
+
+    /// <summary>The query <see cref="Reconcile"/> looks a Created subscription's trigger up with. The value is
+    /// a quoted literal: written bare, one with a space in it is cut at the space and the rest is searched
+    /// for as free text. A value no literal can hold is left to <see cref="Matches"/>, which decides in
+    /// every case.</summary>
+    internal static string LookupQuery(EventSubscription subscription)
     {
         // A trigger type's instances live wherever they were written, so the reconcile is
         // mesh-wide by nature and says so (#3202 — fan-out is opt-in). A type with a registered
         // routing pin (User → Auth) is still served from its one schema: the planner narrows a
         // declared fan-out by the pin before it enumerates.
         var query = MeshWideQuery.Declare($"nodeType:{subscription.TriggerNodeType}");
-        if (subscription is { MatchField.Length: > 0, MatchValue.Length: > 0 })
-            query += $" content.{subscription.MatchField}:{subscription.MatchValue}";
-
-        // One-shot lookup via Query<T> (NOT the workspace GetQuery, which caches by id for the workspace
-        // lifetime — a per-subscription id would leak a registry entry each time). Take the initial
-        // snapshot and stop.
-        AsSystem(() => meshService.Query<MeshNode>(MeshQueryRequest.FromQuery(query))
-                .Where(c => c.ChangeType == QueryChangeType.Initial)
-                .Select(c => c.Items)
-                .Take(1))
-            .Subscribe(items =>
-            {
-                var node = items.FirstOrDefault(n => Matches(subscription, n));
-                if (node is not null)
-                    Execute(subscription, node);
-            }, ex => logger?.LogWarning(ex, "Reconcile query for subscription {Id} failed", subscription.Id));
+        if (subscription is not { MatchField.Length: > 0, MatchValue.Length: > 0 })
+            return query;
+        return subscription.MatchValue.Contains('"') && subscription.MatchValue.Contains('\'')
+            ? $"{query} limit:all"
+            : $"{query} content.{subscription.MatchField}:{QueryParser.QuoteLiteral(subscription.MatchValue)}";
     }
 
     /// <summary>
@@ -402,9 +462,8 @@ public sealed class EventSubscriptionRunner(
         var slot = new System.Reactive.Disposables.SingleAssignmentDisposable();
         if (!nodeChangeSubs.TryAdd(nodeType, slot))
             return;   // lost the race — another emission just established this node type
-        slot.Disposable = AsSystem(() => meshService.Query<MeshNode>(
-                // Same mesh-wide shape as Reconcile, for the same reason (#3202).
-                MeshQueryRequest.FromQuery(MeshWideQuery.OfType(nodeType))))
+        // Same mesh-wide shape as LookupQuery, for the same reason (#3202).
+        slot.Disposable = OpenMeshQuery(TriggerWatchPurpose, MeshWideQuery.OfType(nodeType))
             // Every ChangeType EXCEPT Removed means "a matching node exists now" and is a valid
             // existence-based reconcile trigger: Initial/Reset carry the full snapshot, Added a just-
             // created invitee (the deferred-grant case), Updated an existing one re-emitted. EXCLUDE
@@ -448,6 +507,9 @@ public sealed class EventSubscriptionRunner(
                     nodeChangeSubs.TryRemove(
                         new KeyValuePair<string, IDisposable>(nodeType, slot));
                     slot.Dispose();
+                    // A node created while no watch is open is seen by nobody but a fresh lookup.
+                    foreach (var mark in lookedUp.Where(m => m.Value.NodeType == nodeType).ToList())
+                        lookedUp.TryRemove(mark);
                     logger?.LogWarning(ex,
                         "Trigger-node watch for {NodeType} failed — dropped from the watch registry, "
                         + "so the next emission that needs it opens a fresh one", nodeType);
@@ -795,6 +857,7 @@ public sealed class EventSubscriptionRunner(
                     // failure — the same rule MigrateLegacyScheduledActions applies to its own id guard.
                     // (A permanent failure writes Failed below and leaves the pending set anyway.)
                     executing.TryRemove(subscription.Id, out _);
+                    lookedUp.TryRemove(subscription.Id, out _);
                     logger?.LogWarning(ex, "Event subscription {Id} failed", subscription.Id);
                     AsSystem(() => EventSubscriptionOps.SetStatus(
                             hub, EventSubscriptionNodeType.Path(subscription.Id), EventSubscriptionStatus.Failed, ex.Message))
@@ -1385,5 +1448,6 @@ public sealed class EventSubscriptionRunner(
         catchUpSubs.Dispose();
         executing.Clear();
         deletionChecked.Clear();
+        lookedUp.Clear();
     }
 }
