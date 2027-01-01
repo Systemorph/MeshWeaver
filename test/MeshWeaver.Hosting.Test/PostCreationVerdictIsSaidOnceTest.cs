@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
@@ -39,6 +40,7 @@ public class PostCreationVerdictIsSaidOnceTest : MonolithMeshTestBase
 
     private readonly ParkingPostCreationHandler handler = new();
     private readonly VerdictLine line = new();
+    private readonly SlowCreateValidator slow = new();
 
     public PostCreationVerdictIsSaidOnceTest(ITestOutputHelper output) : base(output)
         // After the base constructor's ClearProviders(); the verdict is an Error line, so no level changes.
@@ -48,6 +50,7 @@ public class PostCreationVerdictIsSaidOnceTest : MonolithMeshTestBase
     protected override MeshBuilder ConfigureMesh(MeshBuilder builder)
         => base.ConfigureMesh(builder).ConfigureServices(services => services
             .AddSingleton<INodePostCreationHandler>(handler)
+            .AddSingleton<INodeValidator>(slow)
             .AddSingleton(new MeshOperationOptions { Timeout = Budget }));
 
     [Fact(Timeout = 90000)]
@@ -83,6 +86,8 @@ public class PostCreationVerdictIsSaidOnceTest : MonolithMeshTestBase
             response.Success.Should().BeFalse(
                 "the line says 'outcome unknown', so that is the answer: a leg that finishes while the "
                 + "line is being written must not answer Ok under it");
+            line.Said.Should().Contain("its post-creation handlers had not finished within",
+                "the write was quick, so the handlers had the budget and the line says so");
             line.Said.Should().Contain($"{nameof(ParkingPostCreationHandler)} (");
             line.Said.Should().Contain(": discovering additional nodes",
                 "the leg was parked in GetAdditionalNodes — Handle had not even been subscribed");
@@ -95,6 +100,64 @@ public class PostCreationVerdictIsSaidOnceTest : MonolithMeshTestBase
         {
             handler.Release();
         }
+    }
+
+    /// <summary>
+    /// MeshWeaver#10510 — one deadline covers the write and the post-creation leg. When the steps up to
+    /// the write took most of it, the line says so, in a template of its own, instead of "the handlers had
+    /// not finished within the whole budget". A validator that answers late stands for the slow part.
+    /// </summary>
+    [Fact(Timeout = 90000)]
+    [ExpectsTimeoutTerminal(TimeoutTerminalKinds.CreatePostCreation,
+        "a post-creation leg cut short by a slow write is the behaviour under test")]
+    public async Task AWriteThatTookMostOfTheBudget_IsNotBlamedOnTheHandlers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var path = $"{TestPartition}/slow-write-{Guid.NewGuid().ToString("N")[..8]}";
+        handler.Park(path);
+        slow.Delay(path, Budget * 0.7);
+        line.OnVerdict(path, () => { });
+        try
+        {
+            var response = await ObserveNodeOperation(new CreateNodeRequest(MeshNode.FromPath(path) with
+                {
+                    Name = "slow write", NodeType = "Markdown", State = MeshNodeState.Active,
+                }))
+                .Select(d => d.Message)
+                .FirstAsync().Await(ct).WaitAsync(Window, ct);
+
+            Output.WriteLine($"LINE:  {line.Said}");
+            response.RejectionReason.Should().Be(NodeCreationRejectionReason.Unavailable);
+            line.Said.Should().NotBeNull("the deadline wrote its verdict while the leg was parked");
+            line.Said.Should().Contain("more than half of the budget was used before they started");
+            line.Said.Should().NotContain("had not finished within",
+                "the handlers never had the whole budget");
+            line.Said.Should().Contain($"{nameof(ParkingPostCreationHandler)} (", "the step is still named");
+        }
+        finally
+        {
+            handler.Release();
+        }
+    }
+
+    /// <summary>Answers late for the one path it was told to, and accepts everything.</summary>
+    private sealed class SlowCreateValidator : INodeValidator
+    {
+        private string? slowPath;
+        private TimeSpan delay;
+
+        public void Delay(string path, TimeSpan by)
+        {
+            delay = by;
+            Volatile.Write(ref slowPath, path);
+        }
+
+        public IReadOnlyCollection<NodeOperation> SupportedOperations => [NodeOperation.Create];
+
+        public IObservable<NodeValidationResult> Validate(NodeValidationContext context)
+            => string.Equals(context.Node.Path, Volatile.Read(ref slowPath), StringComparison.OrdinalIgnoreCase)
+                ? Observable.Timer(delay).Select(_ => NodeValidationResult.Valid())
+                : Observable.Return(NodeValidationResult.Valid());
     }
 
     /// <summary>Parks inside <c>GetAdditionalNodes</c> for the path it was told to. Instance state.</summary>
