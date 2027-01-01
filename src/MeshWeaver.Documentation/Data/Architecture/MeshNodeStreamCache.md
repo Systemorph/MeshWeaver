@@ -168,6 +168,8 @@ After `QueueAdvanceBound` the next write starts although the previous one has no
 - **A write that found its change already in place was answered at once**, while the save that had put it there was still on its way to the store. Now that answer waits for the earlier writes of the queue and for the node's running storage write. If those fail, the write decides again on the owner's state, without the one that failed; when there is still nothing to change, the owner confirms it and the write is a success. At the owner, a patch that changes nothing waits for the running storage write too. The waiting ends 31 s after the caller asked (at least 5 s, for a write that spent that time in the queue), with an error that says the save is not confirmed. The queue slot is not held meanwhile, so saves that wait for each other end.
 - **A conflict retry keeps its turn** instead of going to the end of the queue, and is not run once a later write has started.
 
+**Update the modules before the platform, or together with it.** A module built before this rule may still add with a plain `Update`. On a platform with this rule, such an addition ends with an error when a later write has overtaken it, instead of being repeated: the caller gets the `Conflict`, and the log a warning. `UpdateAtomic` itself works on older platforms too.
+
 What this does **not** cover:
 
 - A write on the owning hub itself (`GetMeshNodeStream()` without a path) does not use this queue. It runs once, in the owner's turn, and is never repeated, so it keeps its order; but it is answered when it is applied, not when it is stored. An `Overwrite` takes its turn in the queue and counts as a later write, and is never repeated either; it too is answered before it is stored.
