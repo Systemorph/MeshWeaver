@@ -196,6 +196,8 @@ An instance that must keep prompts inside the EU (policy `ai-eu-only-processing`
 
 **Every one of these keys is rendered only when a deployment sets it** (trimmed; a blank or whitespace-only value renders no key), and the chart defaults set none — so a deployment record that declares nothing renders exactly what it did before. That guard is load-bearing for the endpoints: the catalog seeder falls back to a section's default endpoint only when the key is *absent*, so a rendered `""` would replace the default with nothing. `deploy/aks/scripts/check-chart-invariants.sh` asserts all of this against a fixture (`testdata/values.eu-ai-residency.yaml`), and its invariant 9 refuses a blank `OpenRouter__Endpoint` or `OpenRouterEU__Endpoint`.
 
+A model name in a deployment record is rendered without the spaces around it, for every provider; a name of spaces only is an empty slot.
+
 ### Declaring each model's context window
 
 The context-window guard (MeshWeaver.Plugins#3517) arms for a model only when its node carries `contextWindowTokens`. The catalog seeder stamps that value from the deployment record, which DECLARES it per model beside the model list (policy `declared-not-derived` — the record is the source of truth, nothing is derived per model in code):
