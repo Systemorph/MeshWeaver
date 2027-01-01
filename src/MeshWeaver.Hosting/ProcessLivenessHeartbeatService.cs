@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using MeshWeaver.Mesh.Threading;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -114,7 +115,8 @@ internal sealed class ProcessLivenessHeartbeatService(
         // on 2026-11-09 fell between two ticks that each read the pool as making progress.
         var queueProbe = new ThreadPoolQueueProbe(() => clock.Elapsed);
         // Names the cause of every pause Orleans logs, the ones too short for a [POOLSTALL] capture included.
-        var pauseWatch = new ThreadPoolPauseWatch(slice, ThreadPoolQueueCensus.Take, new(new ProcessorUseProbe().Read, hubWork));
+        var pauseWatch = new ThreadPoolPauseWatch(slice, ThreadPoolQueueCensus.Take, new(new ProcessorUseProbe().Read, hubWork),
+            new PoolThreadHolders(services.GetService<IoPoolRegistry>).Read);
 
         while (!stopped)
         {
