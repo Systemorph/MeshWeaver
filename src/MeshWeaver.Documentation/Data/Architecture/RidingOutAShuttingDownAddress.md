@@ -606,6 +606,53 @@ gets no goodbye from the leaving host, because its `StreamEndedEvent` rides the 
 other outbound message. It recovers on its next request to the address, which is now refused
 honestly and handed off.
 
+### Draining reads, stopping does not (#10488)
+
+A replica that is being replaced goes through two phases, and only the second one refuses:
+
+| Phase | Begins with | Reads of nodes owned by other replicas |
+|---|---|---|
+| Draining | the first `/drain` probe (`HostDrainSignal`) | Served. The replica still has open sessions, and no router gate reads this signal. |
+| Stopping | `ApplicationStopping` (SIGTERM) | A new read is refused and gives up after about 8 s. A read that is already open still receives what its owner pushes, because only the outbound direction is closed. |
+
+Pinned by `ADrainingReplicaStillReadsFromTheOthersTest`.
+
+A HEALTHY replica can get the same give-up. The end of its line, `Last refusal: …`, says which condition
+it was:
+
+- *"Host is shutting down, cannot route to …"*: the reader's own host is stopping.
+- *"The answer to your request could not be delivered …"*: the owner answered, but the reader's claim is
+  lost in the grain directory ([#8891](../PodHubClaimReassertion)).
+- *"Delivery to '…' failed: …"*: the grain call to the owner failed, for example while the directory
+  moves.
+
+An owner that is itself leaving is not in this list. It answers with its own activation, so the line then
+reads *"the SAME activation … has refused"*.
+
+### An area whose read gave up opens it again (#10488)
+
+A give-up ends the stream so that its reader can read again. A layout area is such a reader, and it did
+not. The area showed an error frame and ended its render. The viewer's own area stream was healthy, so the
+viewer-side re-open (`AreaStreamReopen`) had nothing to react to, and the page kept the error until
+somebody reloaded it.
+
+Now `LayoutAreaHost` shows the reconnecting frame (`hub-recycling`) and opens the read again, at most
+once per 30 s for each area, for as long as the area is open. Up to 20 % is added to each wait at random,
+so that the areas of one outage do not all read again in the same second. The new read runs as the viewer of the area.
+Only `SyncStreamOwnerRefusedException` does this; every other fault ends the render as before. Pinned by
+`AReadThatGaveUpIsOpenedAgainTest`.
+
+**Data feeds do the same (#10504).** A feed (`SubscribeToDataStream`, `Bind`, `BindMany`) is subscribed
+again by the same rules. What the page shows meanwhile:
+
+- An area that a feed has already given data keeps showing it.
+- An area with no data yet shows the reconnecting frame, and gets its control back with the first value.
+
+For this to work, a feed must read again when it is subscribed again. `GetMeshNodeStream` does. A stream
+object that has ended does not: it replays the same refusal, and after three replays the area shows the
+error. `BindMarkdown` and `BindGrid` have their own failure text and are not opened again. Pinned by
+`AFeedThatGaveUpIsOpenedAgainTest`.
+
 ## 🚨 …and work it accepted BEFORE the stop is refused too (#7470)
 
 The intake refusal above covers what arrives **after** `ApplicationStopping`. It did not cover what the

@@ -108,6 +108,23 @@ public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDispo
 
     /// <inheritdoc />
     public IObservable<MeshNode?> Get(string path) =>
+        Get(path, text => JsonSerializer.Deserialize<MeshNode>(text, _jsonOptions));
+
+    /// <inheritdoc />
+    public IObservable<MeshNode?> GetWithRawContent(string path) =>
+        Get(path, text =>
+        {
+            if (JsonSerializer.Deserialize<MeshNode>(text, _jsonOptions) is not { } node)
+                return null;
+            using var answer = JsonDocument.Parse(text);
+            return answer.RootElement.EnumerateObject()
+                .Where(p => string.Equals(p.Name, nameof(MeshNode.Content), StringComparison.OrdinalIgnoreCase)
+                            && p.Value.ValueKind == JsonValueKind.Object)
+                .Select(p => node with { Content = p.Value.Clone() })
+                .FirstOrDefault(node);
+        });
+
+    private IObservable<MeshNode?> Get(string path, Func<string, MeshNode?> read) =>
         Connect().SelectMany(client =>
             _pool.Invoke(async ct =>
             {
@@ -124,7 +141,7 @@ public sealed partial class McpRemoteMeshClient : IRemoteMeshClient, IAsyncDispo
                 if (!text.AsSpan().TrimStart().StartsWith("{"))
                     throw new InvalidOperationException(
                         $"Remote MeshWeaver MCP call failed (get({path})): {Excerpt(text)}");
-                return JsonSerializer.Deserialize<MeshNode>(text, _jsonOptions);
+                return read(text);
             }));
 
     /// <inheritdoc />
