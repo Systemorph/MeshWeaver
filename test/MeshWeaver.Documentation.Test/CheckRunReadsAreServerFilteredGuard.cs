@@ -32,6 +32,12 @@ namespace MeshWeaver.Documentation.Test;
 /// in an assembly models it, and a run only shows it once a commit crosses 100 check-runs — which
 /// is a property of the repository's check volume, not of the change under test. A bigger
 /// <c>per_page</c> is not the fix (100 is the maximum); asking the API for the check by name is.</para>
+///
+/// <para><b>And for CD even the name is not enough</b> (#10511). The same endpoint covers only the 1,000 most
+/// recent check SUITES of a commit, and every scheduled run adds one to main's tip. Measured 2027-01-01: 1,248
+/// suites on a tip that had been the tip for 43 hours, its check green, the named read empty. So
+/// <c>main-cd.yml</c> never reads this endpoint; it asks <c>cd-target.py</c>, which reads the check through
+/// the Build-and-Test run's own suite.</para>
 /// </summary>
 public class CheckRunReadsAreServerFilteredGuard
 {
@@ -67,21 +73,36 @@ public class CheckRunReadsAreServerFilteredGuard
     }
 
     /// <summary>
-    /// 🚨 Discovery found something. A renamed endpoint or a reshaped call would empty the set and
-    /// leave the assertion above passing while it examined nothing — the failure this repository
-    /// meets most often. CD's own gate makes two such reads (the candidate walk and the target's
-    /// required check), so two is the floor.
+    /// CD reads its required check through the one reader that a quiet tip cannot blind, at all three places
+    /// that decide on it (the walk, the gate, the handoff), and never through the commit's own listing.
     /// </summary>
     [Fact]
-    public void TheWorkflowsActuallyYieldCheckRunReads()
+    public void DeliveryReadsItsRequiredCheckThroughTheWorkflowRun()
     {
-        var reads = CheckRunReads();
+        var direct = CheckRunReads().Where(r => r.File == "main-cd.yml").ToList();
+        Assert.True(direct.Count == 0,
+            "main-cd.yml reads commits/<sha>/check-runs:\n  "
+            + string.Join("\n  ", direct.Select(o => $"{o.File}:{o.Line}: {o.Url}"))
+            + "\nThat listing covers only the 1,000 most recent check suites of a commit, so on a tip that stays the "
+            + "tip for about a day and a half a green check reads as absent (#10511). Ask "
+            + "`cd-target.py --check <sha>` instead.");
 
-        Assert.True(reads.Count >= 2,
-            $"Expected at least CD's two check-run reads; found {reads.Count}. Either they were "
-            + "removed or this matcher no longer recognises them — in both cases this guard "
-            + "verifies nothing.");
+        var code = File.ReadAllLines(Path.Combine(RepoPaths.Root, ".github", "workflows", "main-cd.yml"))
+            .Where(l => !Regex.IsMatch(l, @"^\s*#")).ToList();
+        Assert.Equal(1, code.Count(l => l.Contains("cd-target.py --line", StringComparison.Ordinal)));
+        Assert.Equal(2, code.Count(l => l.Contains("cd-target.py --check", StringComparison.Ordinal)));
     }
+
+    /// <summary>
+    /// 🚨 The matcher still recognises a read. No workflow makes one today, so without this the assertions
+    /// above could pass because the pattern matches nothing at all. The first line is the read CD made until #10511.
+    /// </summary>
+    [Theory]
+    [InlineData("""          read -r s c < <(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100&check_name=x" \""", "commits/$SHA/check-runs?per_page=100&check_name=x")]
+    [InlineData("""          gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" """, "commits/$SHA/check-runs?per_page=100")]
+    [InlineData("""          # gh api "repos/$REPO/commits/$SHA/check-runs" """, null)]
+    [InlineData("""          gh api "repos/$REPO/check-suites/1/check-runs" """, null)]
+    public void TheMatcherRecognisesARead(string line, string? url) => Assert.Equal(url, ReadIn(line));
 
     private sealed record Read(string File, int Line, string Url);
 
@@ -105,14 +126,18 @@ public class CheckRunReadsAreServerFilteredGuard
             var lines = File.ReadAllLines(file);
             for (var i = 0; i < lines.Length; i++)
             {
-                if (Regex.IsMatch(lines[i], @"^\s*#")) continue;
-                var m = Regex.Match(lines[i], @"commits/[^""'\s]*/check-runs[^""'\s]*");
-                if (!m.Success) continue;
-
-                reads.Add(new Read(Path.GetFileName(file), i + 1, m.Value));
+                if (ReadIn(lines[i]) is { } url)
+                    reads.Add(new Read(Path.GetFileName(file), i + 1, url));
             }
         }
 
         return reads;
+    }
+
+    private static string? ReadIn(string line)
+    {
+        if (Regex.IsMatch(line, @"^\s*#")) return null;
+        var m = Regex.Match(line, @"commits/[^""'\s]*/check-runs[^""'\s]*");
+        return m.Success ? m.Value : null;
     }
 }

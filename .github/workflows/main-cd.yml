@@ -750,8 +750,8 @@ jobs:
     #   contents  — checkout, for the shared check script
     #   id-token  — OIDC → Azure, to read ACR manifests
     #   issues    — the heal ledger (see "attempt budget" below)
-    #   checks    — `commits/$SHA/check-runs`, the required-check gate
-    #   actions   — `gh run list`, the in-flight-publish check
+    #   checks    — the check runs of Build-and-Test's check suite, the required-check gate
+    #   actions   — Build-and-Test's runs of the commit (`cd-target.py`), and the in-flight-publish check
     permissions:
       contents: read
       id-token: write
@@ -930,14 +930,12 @@ jobs:
           # 🚨 STATUS as well as conclusion. A check that is still RUNNING has conclusion `null`,
           # which is indistinguishable from "never ran" if you only read the conclusion — and the
           # reconciler draws opposite conclusions from those two ("wait" vs "main cannot ship").
-          # Sorted by started_at, not completed_at: an in-progress run has no completed_at.
-          # 🚨 `check_name=` for the same reason as the walk above: an unfiltered page of 100 is
-          # not the commit's check-runs on a busy main, and a truncated read here says `absent`
-          # about a check that is green (#4526).
-          read -r status concl < <(gh api "repos/${{ github.repository }}/commits/$SHA/check-runs?per_page=100&check_name=Consolidate%20test%20results" \
-            --jq '[.check_runs[] | select(.name=="Consolidate test results")]
-                  | sort_by(.started_at) | last // {}
-                  | "\(.status // "absent") \(.conclusion // "none")"')
+          # 🚨 The same reader as the walk above, never `commits/<sha>/check-runs`: that listing drops the
+          # check of a commit that stays the tip for a day and a half, and says `absent` about a green one (#10511).
+          answer=$(python3 .github/scripts/cd-target.py --check "$SHA") || { echo "::error::$answer"; exit 1; }
+          status=$(sed -n 's/^status=//p' <<<"$answer")
+          concl=$(sed -n 's/^conclusion=//p' <<<"$answer")
+          [ -n "$status" ] && [ -n "$concl" ] || { echo "::error::cd-target.py named no state of the required check"; exit 1; }
           # How long CI has had. Distinguishes "no check YET" (a merge seconds ago) from "no check
           # EVER" (AGENTS.md trap #1) without a timer that retries anything.
           # RECONCILE ONLY, deliberately: the push path does not use it, and this is the step every
@@ -5980,7 +5978,7 @@ jobs:
     timeout-minutes: 5
     # Job-level permissions REPLACE the workflow-level map, so every one this job needs is here:
     #   contents — `commits/main`, the tip resolution that tells "superseded" from "stuck"
-    #   checks   — `commits/<head>/check-runs`, the handoff's publishability read. 🚨 NOT covered by
+    #   checks   — HEAD's required check (`cd-target.py --check`), the handoff's publishability read. 🚨 NOT covered by
     #              `contents`: the Checks API needs its own scope, `gate` declares it for the very
     #              same call, and without it this probe 403s, takes the fail-safe warning path and
     #              NEVER dispatches — the whole handoff would be inert behind a green tick, which is
@@ -5991,7 +5989,7 @@ jobs:
     #              without a publisher (MeshWeaver#4652). `actions: write` is the least grant that
     #              allows a dispatch — there is no narrower "dispatch only" scope. The step calls
     #              exactly one mutating command, `gh workflow run` on THIS workflow and `--ref main`.
-    # It checks out three read-only scripts and pushes no code, so id-token and packages are deliberately absent.
+    # It checks out four read-only scripts and pushes no code, so id-token and packages are deliberately absent.
     permissions:
       contents: read
       checks: read
@@ -6027,6 +6025,7 @@ jobs:
           sparse-checkout: |
             .github/scripts/cd-live-publisher.py
             .github/scripts/cd-overtaken.py
+            .github/scripts/cd-target.py
             .github/scripts/ghrest.py
           sparse-checkout-cone-mode: false
       - name: A green, incomplete main must never end a reconcile unpublished
@@ -6539,16 +6538,15 @@ jobs:
           fi
 
           # 🚨 Only a GREEN head is publishable, so only a green head can be owed anything. Same
-          # instrument and same filter as `gate`'s own read, deliberately: a handoff that disagreed
+          # reader as `gate`'s own (`cd-target.py`), deliberately: a handoff that disagreed
           # with the gate about what "green" means would dispatch runs the gate then declines.
-          if ! CHECK=$(gh api "repos/$REPO/commits/$HEAD/check-runs?per_page=100&check_name=Consolidate%20test%20results" \
-                         --jq '[.check_runs[] | select(.name=="Consolidate test results")]
-                               | sort_by(.started_at) | last // {}
-                               | "\(.status // "absent") \(.conclusion // "none")"'); then
+          if ! CHECK=$(python3 .github/scripts/cd-target.py --check "$HEAD"); then
+            printf '%s\n' "$CHECK"
             echo "::warning::could not read the required check on main's tip $SHORT_HEAD, so this run cannot tell whether HEAD is publishable. NOT dispatching — the hourly reconcile remains. Chase the API failure."
             exit 0
           fi
-          read -r C_STATUS C_CONCL <<< "$CHECK"
+          C_STATUS=$(sed -n 's/^status=//p' <<<"$CHECK")
+          C_CONCL=$(sed -n 's/^conclusion=//p' <<<"$CHECK")
           if [ "$C_STATUS" != "completed" ] || [ "$C_CONCL" != "success" ]; then
             echo "nothing owed — main's HEAD $SHORT_HEAD is not publishable yet (\`Consolidate test results\` → $C_STATUS/$C_CONCL). The workflow_run that fires when it settles green IS HEAD's publisher; inventing one now would only be declined."
             exit 0
