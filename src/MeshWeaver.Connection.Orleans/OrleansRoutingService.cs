@@ -2298,10 +2298,17 @@ public class OrleansRoutingService : IRoutingService, IDisposable
         IObservable<bool> RenewClaim() => Observable.Defer(() =>
         {
             var now = DateTime.UtcNow.Ticks;
-            if (now - Volatile.Read(ref renewedAt) < RenewalCooldown.Ticks
-                || !podHubActivations.TryGetValue(address, out var activation))
+            if (now - Volatile.Read(ref renewedAt) < RenewalCooldown.Ticks)
                 return Observable.Return(true);
             Volatile.Write(ref renewedAt, now);
+            if (!podHubActivations.TryGetValue(address, out var activation))
+            {
+                // A landed claim records its activation, so this is a defect, and it must not look healthy.
+                logger.LogWarning(
+                    "Pod-hub claim for {Address} is not in the grain directory, and the activation that holds it "
+                    + "here is not known, so it cannot be claimed anew (#10488).", addressPath);
+                return Observable.Return(true);
+            }
             logger.LogWarning(
                 "Pod-hub claim for {Address} is not in the grain directory although its activation lives here. "
                 + "Ending that activation and claiming anew (#10488).",

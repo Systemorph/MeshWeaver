@@ -161,7 +161,8 @@ public class AHealthyClaimSurvivesAMistakenRefusalTest(AHealthyClaimSurvivesAMis
         var services = mesh.Silo(Owner);
         var grain = services.GetRequiredService<IGrainFactory>().GetGrain<IPodHubGrain>(address.ToString()).GetGrainId();
         var directory = (IEnumerable<KeyValuePair<GrainId, IGrainContext>>)services.GetRequiredService(
-            Type.GetType("Orleans.Runtime.ActivationDirectory, Orleans.Runtime", throwOnError: true)!);
+            Type.GetType("Orleans.Runtime.ActivationDirectory, Orleans.Runtime")
+            ?? throw new InvalidOperationException("Orleans no longer has ActivationDirectory."));
         return directory.Where(a => a.Key.Equals(grain)).Select(a => (ActivationId?)a.Value.ActivationId).FirstOrDefault();
     }
 

@@ -144,7 +144,8 @@ public class AHandOverLostInARollIsRepairedByTheOwnerTest(AHandOverLostInARollIs
     private async Task HoldHandOvers(int silo)
     {
         const BindingFlags any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-        var type = Type.GetType("Orleans.Runtime.GrainDirectory.LocalGrainDirectory, Orleans.Runtime", throwOnError: true)!;
+        var type = Type.GetType("Orleans.Runtime.GrainDirectory.LocalGrainDirectory, Orleans.Runtime")
+                   ?? throw new InvalidOperationException("Orleans no longer has LocalGrainDirectory.");
         var manager = type.GetProperty("HandoffManager", any)?.GetValue(mesh.Silo(silo).GetRequiredService(type))
                       ?? throw new InvalidOperationException("Orleans' LocalGrainDirectory no longer has HandoffManager.");
         var gate = manager.GetType().GetField("executorLock", any)?.GetValue(manager)

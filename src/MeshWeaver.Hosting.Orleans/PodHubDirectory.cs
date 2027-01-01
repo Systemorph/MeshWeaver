@@ -29,7 +29,8 @@ internal sealed class PodHubDirectory(IServiceProvider services) : IPodHubDirect
 
     private IObservable<SiloAddress?> LookupBuiltIn(GrainId grain)
     {
-        var type = Type.GetType(BuiltIn, throwOnError: true)!;
+        var type = Type.GetType(BuiltIn)
+                   ?? throw new InvalidOperationException($"Orleans no longer has {BuiltIn}.");
         var lookup = type.GetMethod("LookupAsync", [typeof(GrainId), typeof(int)])
                      ?? throw new MissingMethodException(type.FullName, "LookupAsync(GrainId, int)");
         var asked = lookup.Invoke(services.GetRequiredService(type), [grain, 0]) as Task
