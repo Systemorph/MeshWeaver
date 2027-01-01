@@ -1,3 +1,4 @@
+using System.Net.Mail;
 using System.Reactive.Linq;
 using MeshWeaver.Data;
 using MeshWeaver.Graph.Configuration;
@@ -98,6 +99,8 @@ public static class GroupInviteExtensions
         var meshService = hub.ServiceProvider.GetRequiredService<IMeshService>();
         var accessService = hub.ServiceProvider.GetRequiredService<AccessService>();
         var normalizedEmail = email.Trim();
+        if (!IsPlainAddress(normalizedEmail))
+            return Observable.Throw<GroupInviteOutcome>(InvalidAddress(emailLocale));
 
         // Look up an existing account by email (one-shot initial snapshot) — as System, see
         // SpaceInviteService.AccountLookup (#4309): as the inviting admin the mirror-pinned read answers
@@ -178,19 +181,29 @@ public static class GroupInviteExtensions
             .Where(t => t.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        return (tokens.Where(IsEmailShaped).ToArray(), tokens.Where(t => !IsEmailShaped(t)).ToArray());
+        return (tokens.Where(IsPlainAddress).ToArray(), tokens.Where(t => !IsPlainAddress(t)).ToArray());
     }
 
-    /// <summary>A pragmatic shape check (not full RFC 5322): one <c>@</c> with a non-empty local part and
-    /// a dotted domain — enough to catch names, stray words, and truncated addresses in a pasted list.</summary>
-    private static bool IsEmailShaped(string token)
+    /// <summary>Whether <paramref name="text"/> is ONE plain address and nothing else: an account's address is
+    /// compared with it as a whole, so a display name, a second address or a stray bracket would be saved and
+    /// never match anybody. Pragmatic, not full RFC 5322: a dotted domain, no whitespace, no list, no
+    /// brackets. Nothing is rewritten.</summary>
+    internal static bool IsPlainAddress(string? text)
     {
-        var at = token.IndexOf('@');
-        if (at <= 0 || at != token.LastIndexOf('@') || at == token.Length - 1)
+        if (string.IsNullOrEmpty(text) || text.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || "<>()[],;:\\\"".Contains(c)))
             return false;
-        var domain = token[(at + 1)..];
-        return domain.Contains('.') && !domain.StartsWith('.') && !domain.EndsWith('.');
+        var at = text.IndexOf('@');
+        if (at <= 0 || at != text.LastIndexOf('@') || at == text.Length - 1)
+            return false;
+        var domain = text[(at + 1)..];
+        return domain.Contains('.') && !domain.StartsWith('.') && !domain.EndsWith('.') && !domain.Contains("..")
+               && MailAddress.TryCreate(text, out var parsed) && parsed.Address == text;
     }
+
+    /// <summary>The refusal of an invitation whose address is not <see cref="IsPlainAddress"/>, in the
+    /// inviter's language. It does not repeat what was typed.</summary>
+    internal static ArgumentException InvalidAddress(string? locale)
+        => new(LocalizationCatalog.Get("ui.inviteInvalidEmail", locale));
 
     private static IObservable<GroupInviteOutcome> ScheduleAndInvite(
         IMeshService meshService, AccessService accessService, string groupPath, string email, string? invitedBy,
