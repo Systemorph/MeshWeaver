@@ -578,15 +578,25 @@ the living activation locally, finds the local route and answers `true`. Only CR
 a directory entry, so nothing is registered. The membership trigger, the refused-answer trigger (#8891) and
 the routers' question (#10443) all end in this same call.
 
-**The repair.** When an answer is still refused after a round that a refused answer had started, the claim
-is not in the directory, whatever `Attach` said. The owner then ends its own activation
-(`IGrainManagementExtension.DeactivateOnIdle`) and claims again, which creates and registers a new one.
+**The repair.** After a claim round that a refused answer started has landed, the owner asks the directory
+itself who holds the entry (`IPodHubDirectory`, which does not use the cache).
 
-- Evidence: a second refusal within 2 min of the landed round (`RenewalEvidenceWindow`). Refusals are
-  taken at most every 5 s, so the repair starts about 5 s after the first refusal.
-- Bound: at most one renewal per address every 30 s (`RenewalCooldown`).
-- Log: one Warning when it renews, one when the claim is registered again.
-- Nothing is lost by ending the activation: it holds no state, and no other process could reach it.
+- The directory names this silo: the claim is fine and nothing is touched.
+- It names nobody, or another silo: the owner ends its own activation and claims anew, which creates and
+  registers a new one. No other process could reach the old one through the directory, and it holds no state.
+- The directory cannot be asked: one Warning, and the claim stays as it is until the next refusal.
+
+Bound: at most one renewal per address every 30 s (`RenewalCooldown`). Log: one Warning when it renews, one
+when the claim was made anew.
+
+🚨 **Never end a claim's activation on suspicion.** Ending a HEALTHY one is not free. Measured while this was
+built: with renewals repeated under dense traffic from a silo whose directory cache was emptied before every
+message, that silo placed a throw-away on itself in the moment without an entry, and most messages were
+lost. With the cache filled, 180 renewals lost nothing. So the directory is asked first, and
+`AHealthyClaimSurvivesAMistakenRefusalTest` pins that a mistaken refusal leaves the activation alone.
+
+Orleans' built-in directory is internal, so `PodHubDirectory` reaches its lookup by reflection. If an update
+renames it, the directory cannot be asked any more: the Warning says why and the test below goes red.
 
 **Pinned** by `AHandOverLostInARollIsRepairedByTheOwnerTest` (three silos on production's directory, one
 joins, the old holder leaves with its hand-over held). Without the repair no answer reaches the hub within
