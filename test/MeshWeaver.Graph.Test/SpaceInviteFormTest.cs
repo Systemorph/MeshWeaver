@@ -133,14 +133,16 @@ public class SpaceInviteFormTest(ITestOutputHelper output) : MonolithMeshTestBas
         second.Summary.Should().Contain("second@acme.com", "the second click states its own outcome");
     }
 
-    [Fact(Timeout = 120000)]
-    public async Task AnInvalidEmail_FailsTheClickWithTheReason()
+    [Theory(Timeout = 120000)]
+    [InlineData("not-an-email")]
+    [InlineData("Jane Roe <jane.roe@example.com>")]
+    public async Task AnInvalidEmail_FailsTheClickWithTheReason(string typed)
     {
         var ct = TestContext.Current.CancellationToken;
         ActAs(Host);
         var form = await OpenForm(ct);
 
-        var state = await InviteAndSettle(form, "not-an-email", ct);
+        var state = await InviteAndSettle(form, typed, ct);
 
         state.Error.Should().Contain("Please enter a valid email address.");
     }
