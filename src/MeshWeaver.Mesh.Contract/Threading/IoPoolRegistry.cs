@@ -252,6 +252,13 @@ public sealed class IoPoolRegistry : IDisposable
             .ToArray();
 
     /// <summary>
+    /// What every pool that EXISTS is running now, and the work that has held it longest, creating none
+    /// (MeshWeaver#5388). Apart from <see cref="Snapshot"/> because it walks the running work.
+    /// </summary>
+    internal IReadOnlyList<IoPoolHolders> Holders() =>
+        _pools.Select(pool => pool.Value.Holders(pool.Key)).ToArray();
+
+    /// <summary>
     /// Completes once <see cref="TotalInFlight"/> reaches zero (polled), or after
     /// <paramref name="timeout"/> elapses — whichever comes first. This is the
     /// "wait for the I/O queue" half of mesh teardown: hub <c>DisposalCompleted</c>

@@ -24,7 +24,9 @@ namespace MeshWeaver.Hosting;
 /// <param name="slice">How long the heartbeat thread asks to sleep between two observations.</param>
 /// <param name="takeCensus">Reads what the queue holds.</param>
 /// <param name="use">What the process did meanwhile, printed at the end of the line.</param>
-internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueCensus> takeCensus, PauseUse? use = null)
+/// <param name="readHolders">Reads what holds the pool's threads, at the same moment as the census.</param>
+internal sealed class ThreadPoolPauseWatch(
+    TimeSpan slice, Func<ThreadPoolQueueCensus> takeCensus, PauseUse? use = null, Func<string>? readHolders = null)
 {
     /// <summary>The shortest pause reported: the same second above which Orleans logs its own line.</summary>
     public static readonly TimeSpan Threshold = TimeSpan.FromSeconds(1);
@@ -34,6 +36,7 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
     private TimeSpan lastObserved;
     private TimeSpan longestStop;
     private ThreadPoolQueueCensus? census;
+    private string? holders;
     private TimeSpan? lastCensus;
 
     /// <summary>Takes one observation and answers the line for a pause that has just ended, or null.</summary>
@@ -64,6 +67,8 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
                 && (lastCensus is not { } last || sample.Elapsed - last >= ThreadPoolStall.QueueCensusCooldown))
             {
                 lastCensus = sample.Elapsed;
+                // Before the census, which walks the whole queue: a pause is short.
+                holders = readHolders?.Invoke();
                 census = takeCensus();
             }
             return null;
@@ -71,13 +76,14 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
 
         // A process that stops while no probe is queued delays no probe, yet Orleans' timer is late all the same.
         var line = waited >= Threshold || longestStop >= Threshold
-            ? Describe(from, lastWaiting ?? sample, sample, waited, longestStop, use?.Render(sample.Elapsed), census)
+            ? Describe(from, lastWaiting ?? sample, sample, waited, longestStop, use?.Render(sample.Elapsed) + holders, census)
             : null;
         use?.Restart(sample.Elapsed);
         baseline = sample;
         lastWaiting = null;
         longestStop = TimeSpan.Zero;
         census = null;
+        holders = null;
         return line;
     }
 
@@ -87,7 +93,7 @@ internal sealed class ThreadPoolPauseWatch(TimeSpan slice, Func<ThreadPoolQueueC
     /// <param name="to">The counters once it had started.</param>
     /// <param name="waited">How long the probe waited.</param>
     /// <param name="stopped">The heartbeat thread's longest late wake-up in that time.</param>
-    /// <param name="use">The rendered <see cref="PauseUse"/>, or null.</param>
+    /// <param name="use">The rendered <see cref="PauseUse"/> and <see cref="PoolThreadHolders"/>, as far as they were read.</param>
     /// <param name="census">What the queue held, or null when it was not read.</param>
     private static string Describe(
         ProcessLivenessSample from, ProcessLivenessSample during, ProcessLivenessSample to, TimeSpan waited, TimeSpan stopped,
