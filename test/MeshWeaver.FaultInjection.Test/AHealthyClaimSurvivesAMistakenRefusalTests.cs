@@ -149,7 +149,7 @@ public class AHealthyClaimSurvivesAMistakenRefusalTest(AHealthyClaimSurvivesAMis
         for (var refusal = 0; refusal < 100; refusal++)
             routing.ReportRefusedReply(address).Should().BeTrue("the address is claimed here");
         await Observable.Interval(TimeSpan.FromMilliseconds(50)).StartWith(0L).Select(_ => directory.Reads(grain))
-            .Should().Within(TimeSpan.FromSeconds(15)).Match(reads => reads >= 2, "an entry not found is looked up again", ct);
+            .Should().Within(TestTimeouts.Convergence).Match(reads => reads >= 2, "an entry not found is looked up again", ct);
         await Task.Delay(TimeSpan.FromSeconds(1), ct);
         Activation(address).Should().Be(before, "the second read named this silo");
         directory.Reads(grain).Should().Be(2, "the refusals in between are throttled to one round");

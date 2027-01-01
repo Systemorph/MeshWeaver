@@ -29,25 +29,33 @@ internal sealed class PodHubDirectory(IServiceProvider services) : IPodHubDirect
 
     private IObservable<SiloAddress?> LookupBuiltIn(GrainId grain)
     {
-        var type = Type.GetType(BuiltIn)
-                   ?? throw new InvalidOperationException($"Orleans no longer has {BuiltIn}.");
-        var lookup = type.GetMethod("LookupAsync", [typeof(GrainId), typeof(int)])
-                     ?? throw new MissingMethodException(type.FullName, "LookupAsync(GrainId, int)");
-        var asked = lookup.Invoke(services.GetRequiredService(type), [grain, 0]) as Task
-                    ?? throw new InvalidOperationException($"{BuiltIn}: LookupAsync no longer returns a Task.");
-        return asked.ToObservable().Select(_ => AddressOf(asked)?.SiloAddress);
+        var members = Members.Value;
+        var asked = members.Lookup.Invoke(services.GetRequiredService(members.Directory), [grain, 0]) as Task
+                    ?? throw new InvalidOperationException($"{BuiltIn}: LookupAsync returned no Task.");
+        return asked.ToObservable().Select(_ => members.AddressOf(asked)?.SiloAddress);
     }
 
-    private static GrainAddress? AddressOf(Task answered)
+    /// <summary>
+    /// Resolved once per process, because it cannot change within one. A failure is kept too: every later
+    /// read throws the same exception, and the caller then leaves the claim as it is and logs a warning.
+    /// </summary>
+    private static readonly Lazy<BuiltInMembers> Members = new(Resolve);
+
+    private sealed record BuiltInMembers(Type Directory, MethodInfo Lookup, Func<Task, GrainAddress?> AddressOf);
+
+    private static BuiltInMembers Resolve()
     {
         const BindingFlags any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-        var answer = answered.GetType().GetProperty("Result")?.GetValue(answered)
+        var directory = Type.GetType(BuiltIn)
+                        ?? throw new InvalidOperationException($"Orleans no longer has {BuiltIn}.");
+        var lookup = directory.GetMethod("LookupAsync", [typeof(GrainId), typeof(int)])
+                     ?? throw new MissingMethodException(directory.FullName, "LookupAsync(GrainId, int)");
+        var result = lookup.ReturnType.GetProperty("Result")
                      ?? throw new InvalidOperationException($"{BuiltIn}: LookupAsync no longer returns a value.");
-        var type = answer.GetType();
-        if (type.GetProperty("Address", any) is { } property)
-            return (GrainAddress?)property.GetValue(answer);
-        return type.GetField("Address", any) is { } field
-            ? (GrainAddress?)field.GetValue(answer)
-            : throw new InvalidOperationException($"{BuiltIn}: {type} no longer has an Address.");
+        if (result.PropertyType.GetProperty("Address", any) is { } property)
+            return new(directory, lookup, answered => (GrainAddress?)property.GetValue(result.GetValue(answered)));
+        return result.PropertyType.GetField("Address", any) is { } field
+            ? new(directory, lookup, answered => (GrainAddress?)field.GetValue(result.GetValue(answered)))
+            : throw new InvalidOperationException($"{BuiltIn}: {result.PropertyType} no longer has an Address.");
     }
 }
