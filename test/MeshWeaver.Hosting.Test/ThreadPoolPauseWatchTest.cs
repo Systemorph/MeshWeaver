@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting;
+using MeshWeaver.Mesh.Threading;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -27,8 +29,9 @@ public class ThreadPoolPauseWatchTest
         new(1, TimeSpan.FromSeconds(seconds), 0, 0, gcPause > 0 ? 1 : 0, TimeSpan.FromSeconds(gcPause),
             1L << 30, true, 16, pending, completed);
 
-    private static ThreadPoolPauseWatch Watch(Func<ThreadPoolQueueCensus>? census = null) =>
-        new(Slice, census ?? (() => throw new InvalidOperationException("no census expected")));
+    private static ThreadPoolPauseWatch Watch(Func<ThreadPoolQueueCensus>? census = null, Func<string>? holders = null) =>
+        new(Slice, census ?? (() => throw new InvalidOperationException("no census expected")),
+            readHolders: holders ?? (() => throw new InvalidOperationException("nothing is read while all is well")));
 
     [Fact]
     public void AGarbageCollection_IsNamed_WhenItCoversThePause()
@@ -59,12 +62,13 @@ public class ThreadPoolPauseWatchTest
     public void ALatePoolInARunningProcess_SaysWhetherItFinishedWork_AndWhatWasQueued(long completed, string cause)
     {
         var censuses = 0;
+        var readings = 0;
         var census = ThreadPoolQueueCensus.Of(new List<object> { new Action(() => { }) }, 10);
         var watch = Watch(() =>
         {
             censuses++;
             return census;
-        });
+        }, () => " heldBy=" + ++readings);
         watch.Observe(At(10), TimeSpan.Zero, null);
         for (var waited = 0.25; waited < 2; waited += 0.25)
             watch.Observe(At(10 + waited, completed: completed, pending: 50), TimeSpan.FromSeconds(waited), null).Should().BeNull();
@@ -73,7 +77,7 @@ public class ThreadPoolPauseWatchTest
 
         line.Should().Contain(cause);
         line.Should().Contain($"poolCompleted=+{completed} ", "what finishes once the block has ended is not progress during it");
-        line.Should().EndWith(census.Render());
+        line.Should().EndWith(" heldBy=1" + census.Render(), "what holds the threads is read with the census, once");
         censuses.Should().Be(1, "the queue is read once per pause, while it is still backed up");
     }
 
@@ -129,14 +133,23 @@ public class ThreadPoolPauseWatchTest
         await using var host = new ServiceCollection()
             .AddSingleton<IConfiguration>(new ConfigurationBuilder().Build())
             .AddLogging(logging => logging.AddProvider(new LinesProvider(lines)))
+            .AddSingleton(new IoPoolRegistry())
             .AddProcessLivenessHeartbeat()
             .BuildServiceProvider();
         var heartbeat = host.GetServices<IHostedService>().Single();
         host.GetRequiredService<ReadRecheckCounters>().QueuedOnOpen();
         var released = 0;
         await heartbeat.StartAsync(ct);
+        using var subscribed = host.GetRequiredService<IoPoolRegistry>().Get(IoPoolNames.Query)
+            .SubscribeThroughPool(Observable.Create<int>(_ =>
+            {
+                SpinWait.SpinUntil(() => Volatile.Read(ref released) == 1, TestTimeouts.Convergence);
+                return Disposable.Empty;
+            })).Subscribe();
         try
         {
+            Assert.True(SpinWait.SpinUntil(() => host.GetRequiredService<IoPoolRegistry>().TotalInFlight == 1, TestTimeouts.Convergence),
+                "the subscribe holds its thread before the others are parked");
             // More parked items than threads the pool can add in the time, so the probe stays behind them.
             var parkers = ThreadPool.ThreadCount + 64;
             for (var i = 0; i < parkers; i++)
@@ -150,8 +163,10 @@ public class ThreadPoolPauseWatchTest
                 .Should().Within(TestTimeouts.Convergence).Match(
                     line => line.Contains("its threads were blocked or in long work", StringComparison.Ordinal)
                         && line.Contains(" cpu=", StringComparison.Ordinal) && line.Contains(" hubWork=0.00s", StringComparison.Ordinal)
+                        && line.Contains(" ioPools=Query running=1 waiting=0 onPoolThreads=1 longest="
+                            + $"{nameof(ThreadPoolPauseWatchTest)}.{nameof(TheHeartbeat_ReportsARealPauseOfTheRealPool)}/poolThread ", StringComparison.Ordinal)
                         && line.Contains("[READRECHECK] since start:", StringComparison.Ordinal),
-                    "every worker was parked while the heartbeat thread ran on time; processor time, hub work and the read re-checks are printed", ct);
+                    "every worker was parked while the heartbeat thread ran on time; processor time, hub work, what held the threads and the read re-checks are printed", ct);
         }
         finally
         {

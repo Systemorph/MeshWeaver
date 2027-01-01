@@ -427,8 +427,34 @@ or user is printed. Read it like this:
 - `cpu` low and mostly `batch`: many short messages in one work item.
 - `cpu` low and `hubWork` small: the cause is outside the hubs. Not timed are work a handler hands to the
   pool, network and web work, timers, and hubs that are being disposed (they have threads of their own).
+  The next fields say what held the threads instead.
 
 `HubWorkTimes` does the timing. A message below 50 ms costs one timestamp, no allocation and no lock.
+
+What held the threads is read once, together with the census: while the pause still lasts, at most once per
+minute, and not at all while all is well. A second pause within the minute has neither.
+
+| Field | What it says |
+|---|---|
+| `poolBusy=22 of 24` | threads that have taken work, of all threads the pool has. The others are idle |
+| `blockedOnTask=18` | threads inside a synchronous wait for a task (`.Wait()`, `.Result`). It is the runtime's own count; a wait on a lock or an event is not in it |
+| `poolWait=futex_wait_queue x19, sk_wait_data x2, running x3` | the kernel function each pool thread sleeps in, on Linux. `futex…` is every wait inside the process: lock, task, event, sleep, and an idle thread. `sk_…`, `…poll…` is a blocking network call; `io_schedule`, `folio_wait…` and names of a file system are disk. `running` is computing or waiting for a processor. `unknown`: the kernel gives no name. `partial` at the end: the reading stopped after 50 ms, so that it cannot delay the heartbeat itself, and the counts are too low |
+| `ioPools=Query running=12 waiting=30 onPoolThreads=9 longest=MeshQuery.Merge/poolThread 3.20s; …` | I/O pools with work, by kind of resource (all stores of one kind together), the five that hold most pool threads |
+
+`longest` is the work that has run longest, as the type and method it came from, and whose thread it holds:
+`poolThread` holds a thread of the ThreadPool until it ends and is named before any other; `ownThread`
+blocks a thread the I/O pool started itself, so it does not hold up the ThreadPool; `async` gives its thread
+back whenever it awaits. A field that could not be read says `n/a`. Code that is not the platform's own is
+`other`; no store, path, address or user is printed. Read it like this:
+
+- `blockedOnTask` near `poolBusy`: code waits synchronously for work that itself needs a pool thread.
+- `blockedOnTask` low, `futex…` well above the idle threads: a lock or an event; `running` many with `cpu` low:
+  too little processor.
+- `onPoolThreads` near `poolBusy`: the named work holds the pool.
+- All of them low: the threads are free again at once and the queue is the question; see the census.
+
+`PoolThreadHolders` reads it. It takes no dump and stops no thread, so it cannot name the line of code a
+thread waits in. `PoolThreadHoldersTest` holds each kind of work and reads the fields.
 
 The last row is `[READRECHECK]`: what re-deciding the open per-user reads has cost since the process
 started. Subtract two lines to read a period.

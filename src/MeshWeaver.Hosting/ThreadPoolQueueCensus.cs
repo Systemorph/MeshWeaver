@@ -190,7 +190,9 @@ public sealed record ThreadPoolQueueCensus(
     /// targets, whose method is declared outside <c>System.Reactive</c> and the core library: the code the
     /// Rx timer ends up calling (the subscriber's lambda). Null when none is found within the bounds.
     /// </summary>
-    internal static string? UserCallbackBehind(object root)
+    /// <param name="root">Where the walk starts.</param>
+    /// <param name="nameOf">Names a callback; null for its full method name.</param>
+    internal static string? UserCallbackBehind(object root, Func<Delegate, string>? nameOf = null)
     {
         var seen = new HashSet<object>(ReferenceEqualityComparer.Instance) { root };
         var level = new List<object> { root };
@@ -205,7 +207,7 @@ public sealed record ThreadPoolQueueCensus(
                     var assembly = action.Method.DeclaringType?.Assembly.GetName().Name;
                     if (assembly is not ("System.Reactive" or "System.Private.CoreLib"))
                     {
-                        found.Add(MethodOf(action));
+                        found.Add((nameOf ?? MethodOf)(action));
                         continue;
                     }
                     if (action.Target is { } target && seen.Add(target))
