@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Text;
@@ -20,8 +21,16 @@ namespace MeshWeaver.Hosting;
 /// </summary>
 /// <param name="pools">Resolves the I/O pools, or answers null when this process has none.</param>
 /// <param name="taskDirectory">The kernel's list of this process's threads; a machine without it prints <c>n/a</c>.</param>
-internal sealed class PoolThreadHolders(Func<IoPoolRegistry?> pools, string taskDirectory = PoolThreadHolders.OwnThreads)
+/// <param name="walkLimit">How long the walk over the threads may take; null for <see cref="WalkLimit"/>.</param>
+internal sealed class PoolThreadHolders(
+    Func<IoPoolRegistry?> pools, string taskDirectory = PoolThreadHolders.OwnThreads, TimeSpan? walkLimit = null)
 {
+    /// <summary>
+    /// The longest the walk over the threads may take. It runs on the heartbeat's thread in the middle of a
+    /// pause, so on a throttled machine it would otherwise show up as the late heartbeat it helps to explain.
+    /// </summary>
+    internal static readonly TimeSpan WalkLimit = TimeSpan.FromMilliseconds(50);
+
     /// <summary>Where Linux lists the threads of the process that reads it.</summary>
     internal const string OwnThreads = "/proc/self/task";
 
@@ -80,22 +89,30 @@ internal sealed class PoolThreadHolders(Func<IoPoolRegistry?> pools, string task
     {
         if (!Directory.Exists(taskDirectory))
             return null;
-        var waits = Directory.EnumerateDirectories(taskDirectory)
-            .Take(MaxThreads)
-            .Select(WaitOf)
-            .OfType<string>()
+        var started = Stopwatch.GetTimestamp();
+        var limit = walkLimit ?? WalkLimit;
+        var read = new List<string?>();
+        var partial = false;
+        foreach (var thread in Directory.EnumerateDirectories(taskDirectory))
+        {
+            if (partial = read.Count == MaxThreads || Stopwatch.GetElapsedTime(started) >= limit)
+                break;
+            read.Add(WaitOf(thread));
+        }
+
+        var waits = read.OfType<string>()
             .GroupBy(wait => wait, StringComparer.Ordinal)
             .Select(group => (Kind: group.Key, Count: group.Count()))
             .OrderByDescending(wait => wait.Count)
             .ThenBy(wait => wait.Kind, StringComparer.Ordinal)
             .ToArray();
         if (waits.Length == 0)
-            return null;
+            return partial ? "partial" : null;
         var named = string.Join(", ", waits.Take(MaxNamed)
             .Select(wait => string.Create(CultureInfo.InvariantCulture, $"{wait.Kind} x{wait.Count}")));
-        return waits.Length > MaxNamed
-            ? string.Create(CultureInfo.InvariantCulture, $"{named}, other x{waits.Skip(MaxNamed).Sum(wait => wait.Count)}")
-            : named;
+        if (waits.Length > MaxNamed)
+            named += string.Create(CultureInfo.InvariantCulture, $", other x{waits.Skip(MaxNamed).Sum(wait => wait.Count)}");
+        return partial ? named + " partial" : named;
     }
 
     /// <summary>What one thread is in, or null when it is no pool worker or has just ended.</summary>

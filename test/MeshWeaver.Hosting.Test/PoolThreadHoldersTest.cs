@@ -16,7 +16,7 @@ namespace MeshWeaver.Hosting.Test;
 /// The end of the <c>[POOLPAUSE]</c> line names what held the pool's threads (MeshWeaver#5388). Each test
 /// holds real work and reads the fields; released in a <c>finally</c>, nothing here sleeps to be right.
 /// </summary>
-public class PoolThreadHoldersTest : IDisposable
+public class PoolThreadHoldersTest(ITestOutputHelper output) : IDisposable
 {
     private readonly IoPoolRegistry pools = new(new IoPoolOptions { Query = 2 });
     private readonly string threads = Directory.CreateTempSubdirectory("pool-threads").FullName;
@@ -27,7 +27,7 @@ public class PoolThreadHoldersTest : IDisposable
     private static void Until(Func<bool> condition) =>
         Assert.True(SpinWait.SpinUntil(condition, TestTimeouts.Convergence), "the work never started");
 
-    private string Read(string? directory = null) => new PoolThreadHolders(() => pools, directory ?? threads).Read();
+    private string Read(string? directory = null) => new PoolThreadHolders(() => pools, directory ?? threads, TestTimeouts.Convergence).Read();
 
     /// <summary>
     /// Three kinds of running work, told apart by whose thread they hold. The subscribe is named by the
@@ -153,21 +153,38 @@ public class PoolThreadHoldersTest : IDisposable
         Read().Should().Contain(" poolWait=futex_wait_queue x2, unknown x2, running x1, sk_wait_data x1 ioPools=");
     }
 
+    /// <summary>The walk runs during a pause on the heartbeat's thread: out of time, it stops and says so.</summary>
+    [Fact]
+    public void AWalkOutOfTime_StopsAndSaysItIsPartial()
+    {
+        var thread = Directory.CreateDirectory(Path.Combine(threads, "1")).FullName;
+        File.WriteAllText(Path.Combine(thread, "stat"), $"1 ({PoolThreadHolders.WorkerName}) R 1");
+
+        new PoolThreadHolders(() => pools, threads, TimeSpan.Zero).Read().Should().Contain(" poolWait=partial ioPools=");
+        Read().Should().Contain(" poolWait=running x1 ioPools=");
+    }
+
     /// <summary>On Linux the real files answer for the real pool; anywhere else the field says it was not read.</summary>
     [Fact]
     public void TheRealThreadsOfThisProcess_AreRead_WhereTheKernelListsThem()
     {
+        var never = new TaskCompletionSource();
         try
         {
-            ThreadPool.UnsafeQueueUserWorkItem(_ => Hold(), null);
+            ThreadPool.UnsafeQueueUserWorkItem(_ => never.Task.Wait(TestTimeouts.Convergence), null);
             if (OperatingSystem.IsLinux())
-                Until(() => Regex.IsMatch(Read(PoolThreadHolders.OwnThreads), @" poolWait=\w+ x\d+"));
+            {
+                var line = "";
+                Until(() => Regex.IsMatch(line = Read(PoolThreadHolders.OwnThreads), @" poolWait=.*\b(?!running)\w+ x\d+.* ioPools="));
+                // The kernel may hide the names (unknown); the result file says what this machine gave.
+                output.WriteLine(line);
+            }
             else
                 Read(PoolThreadHolders.OwnThreads).Should().Contain(" poolWait=n/a ");
         }
         finally
         {
-            Volatile.Write(ref released, 1);
+            never.SetResult();
         }
     }
 

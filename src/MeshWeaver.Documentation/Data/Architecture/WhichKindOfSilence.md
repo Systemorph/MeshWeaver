@@ -438,7 +438,7 @@ minute, and not at all while all is well. A second pause within the minute has n
 |---|---|
 | `poolBusy=22 of 24` | threads that have taken work, of all threads the pool has. The others are idle |
 | `blockedOnTask=18` | threads inside a synchronous wait for a task (`.Wait()`, `.Result`). It is the runtime's own count; a wait on a lock or an event is not in it |
-| `poolWait=futex_wait_queue x19, sk_wait_data x2, running x3` | the kernel function each pool thread sleeps in, on Linux. `futex…` is every wait inside the process: lock, task, event, sleep, and an idle thread. `sk_…`, `…poll…` is a blocking network call; `io_schedule`, `folio_wait…` and names of a file system are disk. `running` is computing or waiting for a processor. `unknown`: the kernel gives no name |
+| `poolWait=futex_wait_queue x19, sk_wait_data x2, running x3` | the kernel function each pool thread sleeps in, on Linux. `futex…` is every wait inside the process: lock, task, event, sleep, and an idle thread. `sk_…`, `…poll…` is a blocking network call; `io_schedule`, `folio_wait…` and names of a file system are disk. `running` is computing or waiting for a processor. `unknown`: the kernel gives no name. `partial` at the end: the reading stopped after 50 ms, so that it cannot delay the heartbeat itself, and the counts are too low |
 | `ioPools=Query running=12 waiting=30 onPoolThreads=9 longest=MeshQuery.Merge/poolThread 3.20s; …` | I/O pools with work, by kind of resource (all stores of one kind together), the five that hold most pool threads |
 
 `longest` is the work that has run longest, as the type and method it came from, and whose thread it holds:
