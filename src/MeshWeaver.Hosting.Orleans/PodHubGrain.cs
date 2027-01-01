@@ -130,6 +130,8 @@ internal sealed class PodHubGrain(
         // tied to the registration, not to traffic.
         released = false;
         TryDelayDeactivation(TimeSpan.MaxValue);
+        // The owner can end exactly THIS activation when the directory turns out not to name it (#10488).
+        localRoutes.ClaimHeldBy(address, GrainContext);
         logger.LogDebug("[POD-HUB] {Address} attached and pinned on this silo", AddressPath);
         return Task.FromResult(true);
     }
