@@ -91,6 +91,15 @@ Nothing newer is delivered. The run says how long the oldest commit has been wai
 about 15 minutes, so after 120 minutes a run that publishes nothing is **red** and files the usual
 delivery alert. The cure is a green check on the tip, never a branch head in its place.
 
+A check that is green must also be *found* green
+([MeshWeaver#10511](https://github.com/Systemorph/MeshWeaver/issues/10511)). GitHub's list of a commit's
+check runs covers only the 1,000 most recent check suites. Every scheduled run adds one to the tip of
+main, so on a tip that stays the tip for about a day and a half the green check drops out of the list and
+reads as "never ran". Measured on 2027-01-01: 1,248 suites on a tip whose check had been green for 43
+hours, and a standstill alarm although everything was delivered. So `gate` and `delivery-verdict` ask
+`cd-target.py`, which finds the Build-and-Test runs of the commit and reads the check in each run's own
+suite. A list that is unreadable or incomplete never counts as green.
+
 The cost of the rule is that wait: a merged change ships once main's own check on the merge is green,
 not on the strength of the pull request's run.
 
