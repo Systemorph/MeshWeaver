@@ -820,6 +820,14 @@ trail (`CREATE_STAGE post-creation-handlers: …`):
 | `<handler> (i/n): discovering additional nodes` | asking that handler for its `GetAdditionalNodes` and enumerating them, before `Handle` is subscribed |
 | `<handler> (i/n): additional nodes` | persisting that handler's `GetAdditionalNodes` |
 
+**One deadline covers the write and this leg** (MeshWeaver#10510). A create whose admission, validators or
+write took most of `MeshOperationOptions.Timeout` ends here as well, with handlers that were given only the
+rest. When less than half of the budget was left, the log line is therefore a different one:
+`… was written only after <written>s of its <budget>s, so its post-creation handlers had not finished in the
+<left>s that remained …`. Read it as a slow write, not as a slow handler. The plain line, `… had not
+finished within <budget>s …`, means the handlers had at least half of the budget. Error telemetry carries a
+line's template and never its values, so the two are told apart there as well.
+
 `<handler>` is the type name, or for a module's proxy
 `<registered type or interface> [module <name>, registration <index>]`, read from the module's
 CURRENT generation on every call (the proxy outlives a live swap, which may change the implementing
