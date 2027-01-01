@@ -44,7 +44,12 @@ public static class DataGridBinding
             {
                 // ONE ordered subscription: the loading state first, so it can never overwrite a
                 // row set that arrived first.
-                host.RegisterForDisposal(context.Area, host.OwnFeed(rows
+                host.RegisterForDisposal(context.Area, host.OwnFeed(host
+                    .ReopenFeed(rows, context.Area, id, () =>
+                    {
+                        host.UpdateData(emptyId, host.Localize("error.areaReconnecting"));
+                        host.UpdateData(loadingId, false);
+                    })
                     .Select(set => (Rows: set.ToImmutableList(), Loading: false, Empty: emptyText))
                     .StartWithInline((Rows: ImmutableList<TRow>.Empty, Loading: true, Empty: ""))
                     .Subscribe(
