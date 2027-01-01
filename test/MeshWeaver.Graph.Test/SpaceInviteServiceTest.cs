@@ -89,6 +89,62 @@ public class SpaceInviteServiceTest(ITestOutputHelper output) : MonolithMeshTest
     }
 
     /// <summary>
+    /// Anything but ONE plain address is refused, in the inviter's language, and nothing is saved: an
+    /// account's address is compared with the whole text, so such an entry would never match a sign-up
+    /// and nobody would be told.
+    /// </summary>
+    [Theory(Timeout = 60000)]
+    [InlineData("Jane Roe <jane.roe@example.com>")]
+    [InlineData("<jane.roe@example.com>")]
+    [InlineData("jane.roe@example.com, max.muster@example.com")]
+    [InlineData("jane.roe@example.com max.muster@example.com")]
+    [InlineData("jane.roe@example.com;")]
+    [InlineData("\"jane.roe@example.com\"")]
+    [InlineData("mailto:jane.roe@example.com")]
+    [InlineData("jane. roe@example.com")]
+    [InlineData("jane.roe@example")]
+    [InlineData("jane.roe@example..com")]
+    [InlineData("jane.roe@@example.com")]
+    [InlineData("@example.com")]
+    [InlineData("jane.roe")]
+    public async Task AnythingButOnePlainAddress_IsRefused_AndNothingIsSaved(string typed)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var access = Mesh.ServiceProvider.GetRequiredService<AccessService>();
+        access.SetContext(TestUsers.Admin with { Locale = "de" });
+
+        // Both operations: the invite and the access dialog's grant by email.
+        var invite = await Assert.ThrowsAsync<ArgumentException>(() => NewService()
+            .Invite(Space, typed, "Viewer", pin: false, invitedBy: "admin")
+            .FirstAsync().Timeout(30.Seconds()).Await(ct));
+        Assert.Equal("Bitte geben Sie eine gültige E-Mail-Adresse ein.", invite.Message);
+
+        access.SetContext(TestUsers.Admin with { Locale = "en" });
+        var grant = await Assert.ThrowsAsync<ArgumentException>(() => NewService()
+            .GrantOrScheduleAccess(Space, typed, "Viewer", pin: false, invitedBy: "admin")
+            .FirstAsync().Timeout(30.Seconds()).Await(ct));
+        Assert.Equal("Please enter a valid email address.", grant.Message);
+
+        // The refusal is decided before the first write, so reading the node itself now is the answer.
+        var saved = await access.RunAsSystem(() =>
+                Mesh.GetMeshNode($"{InvitationNodeType.Namespace}/{SpaceInviteService.Slug(typed.Trim())}"))
+            .FirstAsync().Timeout(30.Seconds()).Await(ct);
+        Assert.Null(saved);
+    }
+
+    /// <summary>Unusual but plain addresses are still invited, and the outer blanks are still ignored.</summary>
+    [Theory(Timeout = 60000)]
+    [InlineData("jane.roe+team@mail.example.com")]
+    [InlineData("max_o'muster-1@example.co.uk")]
+    [InlineData("  jane.roe@example.com  ")]
+    public async Task APlainAddress_IsStillInvited(string typed)
+    {
+        var outcome = await NewService().Invite(Space, typed, "Viewer", pin: false, invitedBy: "admin")
+            .FirstAsync().Timeout(30.Seconds()).Await(TestContext.Current.CancellationToken);
+        Assert.Equal(SpaceInviteOutcome.Invited, outcome);
+    }
+
+    /// <summary>
     /// The host's personal message travels on the invitation as <see cref="Invitation.Message"/>, kept
     /// apart from the platform's admin-facing <see cref="Invitation.Note"/> (Plugins#4551): the email
     /// renders the first and must never render the second.

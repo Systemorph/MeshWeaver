@@ -43,6 +43,8 @@ public class GroupBulkInviteParseTest
     [InlineData("anna@acmecom")]      // undotted domain (the classic truncated paste)
     [InlineData("anna@@acme.com")]    // double @
     [InlineData("anna@.acme.com.")]   // leading/trailing dot in domain
+    [InlineData("anna@acme..com")]    // empty part in domain
+    [InlineData("\"anna@acme.com\"")] // quoted: saved as typed it would match nobody
     public void ParseEmails_FlagsJunkTokensAsInvalid(string junk)
     {
         var (valid, invalid) = GroupInviteExtensions.ParseEmails($"good@acme.com\n{junk}");

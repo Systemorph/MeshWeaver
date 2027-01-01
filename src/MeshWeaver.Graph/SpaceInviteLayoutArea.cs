@@ -155,7 +155,7 @@ public static class SpaceInviteLayoutArea
         var pin = form.GetValueOrDefault("pin") is true or "true" or "True";
         var message = form.GetValueOrDefault("message")?.ToString();
         var language = form.GetValueOrDefault("language")?.ToString();
-        if (string.IsNullOrEmpty(email) || !email.Contains('@'))
+        if (string.IsNullOrEmpty(email) || !GroupInviteExtensions.IsPlainAddress(email))
             return Observable.Throw<string>(new ArgumentException(host.Localize("ui.inviteInvalidEmail")));
         if (string.IsNullOrEmpty(role)) role = Role.Editor.Id;
         if (caller?.ObjectId is not { Length: > 0 } callerId)

@@ -40,6 +40,26 @@ public class GroupInviteExtensionsTest(ITestOutputHelper output) : MonolithMeshT
             }).Should().Emit(cancellationToken: cancellationToken);
     }
 
+    /// <summary>The single invite refuses what the bulk invite reports as invalid; nothing is saved.</summary>
+    [Theory(Timeout = 60000)]
+    [InlineData("Jane Roe <jane.roe@example.com>")]
+    [InlineData("jane.roe@example")]
+    public async Task AnythingButOnePlainAddress_IsRefused_AndNothingIsSaved(string typed)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await SeedGroupAsync(ct);
+
+        var refusal = await Assert.ThrowsAsync<ArgumentException>(() => Mesh
+            .InviteToGroup(GroupPath, typed, invitedBy: "admin")
+            .FirstAsync().Timeout(30.Seconds()).Await(ct));
+        Assert.Equal("Please enter a valid email address.", refusal.Message);
+
+        var saved = await Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => Mesh.GetMeshNode($"{InvitationNodeType.Namespace}/{SpaceInviteService.Slug(typed)}"))
+            .FirstAsync().Timeout(30.Seconds()).Await(ct);
+        Assert.Null(saved);
+    }
+
     [Fact(Timeout = 60000)]
     public async Task InviteExistingUser_AddsMembershipImmediately()
     {
