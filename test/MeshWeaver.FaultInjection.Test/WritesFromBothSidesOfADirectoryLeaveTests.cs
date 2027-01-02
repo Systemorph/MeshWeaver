@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Reactive;
 using System.Reactive.Linq;
@@ -240,7 +241,8 @@ public sealed class DeactivationHold : IConfigureGrainContextProvider, IConfigur
     }
 
     /// <inheritdoc />
-    public bool TryGetConfigurator(GrainType grainType, GrainProperties properties, out IConfigureGrainContext? configurator)
+    public bool TryGetConfigurator(GrainType grainType, GrainProperties properties,
+        [NotNullWhen(true)] out IConfigureGrainContext? configurator)
     {
         // Node hubs only: Orleans' own grain contexts do not all have a lifecycle to join.
         var isNodeHub = grainType.ToString() == "messagehub";
