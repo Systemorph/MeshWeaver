@@ -96,14 +96,16 @@ public class OverviewMarkdownFreshnessTest(ITestOutputHelper output) : MonolithM
 
     private async Task WriteAndObserve(string source)
     {
+        // A rendering the write brings itself is stored as sent, so this one is as stale as the first.
+        var stale = $"<p>STALE CACHED BODY {source.Length}</p>";
         await Mesh.GetMeshNodeStream(Path).Update(node => node with
         {
-            Content = new MarkdownContent { Content = source, PrerenderedHtml = Stale },
-            PreRenderedHtml = Stale,
+            Content = new MarkdownContent { Content = source, PrerenderedHtml = stale },
+            PreRenderedHtml = stale,
         }).Should().Emit();
         var stored = await Mesh.GetMeshNodeStream(Path)
             .Where(node => MarkdownBody.Of(node, Mesh.JsonSerializerOptions) == source).Should().Emit();
-        Assert.Equal(Stale, stored.PreRenderedHtml);
+        Assert.Equal(stale, stored.PreRenderedHtml);
     }
 
     /// <summary>
