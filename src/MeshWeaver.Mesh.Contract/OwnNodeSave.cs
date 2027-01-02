@@ -2,10 +2,12 @@ using System.Collections.Immutable;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using MeshWeaver.Data;
 using MeshWeaver.Data.Serialization;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
+using MeshWeaver.Messaging.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -125,9 +127,10 @@ internal sealed class OwnNodeStoreState
     {
         lock (gate)
         {
-            // The same row with a newer reference: that change added nothing to the row.
+            // The same row with a newer reference: that change added nothing to the row. Or with the second of
+            // two states this hub has at one version, which replaced the first. Answers can come in either order.
             if (known is null || rowVersion > known.RowVersion
-                || (rowVersion == known.RowVersion && reference.Version > known.Reference.Version))
+                || (rowVersion == known.RowVersion && reference.Version >= known.Reference.Version))
                 known = new Known(reference, rowVersion, diverged);
             attempts = attempts.RemoveAll(a => a.Written.Version <= known.RowVersion);
             var waiting = deferred;
@@ -198,8 +201,18 @@ internal static class OwnNodeSave
 
         void Confirm(MeshNode reference, long rowVersion, bool diverged)
         {
-            if (state!.Stored(reference, rowVersion, diverged) is { } waiting)
-                takeOver(waiting);
+            if (state!.Stored(reference, rowVersion, diverged) is null)
+                return;
+            // A row waited for this save. It is read again: the one that was reported contains this save only if
+            // the store holds it, which is not certain when another provider reported it or the store was set back.
+            storage.Read(mine.Path, LosslessRead.Of(options)).Take(1).Subscribe(
+                row =>
+                {
+                    if (row is not null && row.Version > rowVersion)
+                        takeOver(row);
+                },
+                ex => logger?.LogWarning(ex,
+                    "[SaveMeshNode] {Path}: a newer stored row could not be read. The next save merges with it", mine.Path));
         }
 
         IObservable<Saved?> Try(int attempt) => Observable.Defer(() =>
@@ -209,10 +222,12 @@ internal static class OwnNodeSave
             // A newer own state is stored already, and it contains this one.
             if (mine.Version < known.Reference.Version)
                 return Observable.Return<Saved?>(new Saved(known.Reference, false));
-            if (mine.Version == known.Reference.Version && IsSameWrite(mine, known.Reference, options))
+            if (mine.Version == known.Reference.Version
+                && IsSameWrite(mine, known.Reference, options, trustStamp: false))
                 return Observable.Return<Saved?>(new Saved(known.Reference, false));
-            // Two states of one hub at one version: the version alone would not tell this row from another
-            // hub's, so this one is merged into the row too, and gets a version of its own.
+            // Two states of one hub can have one version: a node stored at version 0 is saved as version 1, and
+            // its first change is version 1 too. The version then does not tell this hub's row from another
+            // hub's, so the row is read.
             return known.Diverged || mine.Version <= known.RowVersion
                 ? Reconcile(attempt, known)
                 : Conditional(mine, mine, known.RowVersion, () => Reconcile(attempt, known, known.RowVersion));
@@ -243,7 +258,7 @@ internal static class OwnNodeSave
         IObservable<Saved?> Reconcile(int attempt, OwnNodeStoreState.Known known, long? refusedAt = null)
             => attempt > MaxTries
                 ? Observable.Throw<Saved?>(new OwnNodeSaveContendedException(mine.Path, mine.Version, MaxTries))
-                : storage.Read(mine.Path, options).Take(1).DefaultIfEmpty().SelectMany(row =>
+                : storage.Read(mine.Path, LosslessRead.Of(options)).Take(1).DefaultIfEmpty().SelectMany(row =>
             {
                 if (row is null || IsLaterIncarnation(row, mine))
                     return Observable.Throw<Saved?>(new NodeDeletedUpdateRefusedException(mine.Path));
@@ -263,7 +278,9 @@ internal static class OwnNodeSave
                 var expected = row.Version == refusedAt ? 0 : row.Version;
                 // The store is BEHIND what the hub loaded, or unchanged: the hub's state contains the row.
                 return row.Version < known.RowVersion
-                       || (row.Version == known.RowVersion && !known.Diverged && mine.Version > known.Reference.Version)
+                       || (row.Version == known.RowVersion && !known.Diverged
+                           && (mine.Version > known.Reference.Version
+                               || IsSameWrite(known.Reference, row, options, trustStamp: false)))
                     ? Conditional(mine, mine, expected, () => Reconcile(attempt + 1, known, expected))
                     : MergeInto(attempt, known, row, expected);
             });
@@ -363,8 +380,13 @@ internal static class OwnNodeSave
         MeshNodePatchMerge.Apply(merged, patch, MeshNodePatchMerge.ExtractBaseValues(before, patch), conflicts.Add);
         if (JsonNode.DeepEquals(merged, live))
             return (null, conflicts.ToImmutable());
-        var node = merged.Deserialize<MeshNode>(options)
-            ?? throw new JsonException($"The merged state of '{mine.Path}' could not be read back.");
+        // Lossless: this state is stored, so a field that only a newer build of the content type knows must
+        // not be dropped by the build this hub runs (#9604).
+        MeshNode? node;
+        using (ContentMemberCoverage.Lossless())
+            node = merged.Deserialize<MeshNode>(options);
+        if (node is null)
+            throw new JsonException($"The merged state of '{mine.Path}' could not be read back.");
         return (node with
         {
             CreatedDate = row.CreatedDate,
@@ -373,6 +395,38 @@ internal static class OwnNodeSave
             Version = MeshNode.NextVersion(Math.Max(row.Version, mine.Version))
         }, conflicts.ToImmutable());
     }
+}
+
+/// <summary>
+/// Reads typed content inside <see cref="ContentMemberCoverage.Lossless"/>. That scope is bound to the thread
+/// that deserializes, and a store does that on a thread of its own, so the scope travels in the options.
+/// </summary>
+internal sealed class LosslessRead(ObjectPolymorphicConverter typed) : JsonConverter<object>
+{
+    /// <summary>The hub's options, keeping fields that only a newer build of a content type knows.</summary>
+    /// <param name="options">The hub's serializer options.</param>
+    internal static JsonSerializerOptions Of(JsonSerializerOptions options)
+    {
+        if (options.Converters.OfType<ObjectPolymorphicConverter>().FirstOrDefault() is not { } typed)
+            return options;
+        var lossless = new JsonSerializerOptions(options);
+        lossless.Converters.Insert(0, new LosslessRead(typed));
+        return lossless;
+    }
+
+    /// <inheritdoc />
+    public override bool CanConvert(Type typeToConvert) => typed.CanConvert(typeToConvert);
+
+    /// <inheritdoc />
+    public override object? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        using (ContentMemberCoverage.Lossless())
+            return typed.Read(ref reader, typeToConvert, options);
+    }
+
+    /// <inheritdoc />
+    public override void Write(Utf8JsonWriter writer, object value, JsonSerializerOptions options)
+        => typed.Write(writer, value, options);
 }
 
 /// <summary>
