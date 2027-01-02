@@ -234,6 +234,8 @@ public static class MeshDataSourceExtensions
             })
             .WithServices(services => services
                 .AddSingleton<OwnNodeCache>()
+                // Which stored row this hub's copy was built on: every own save is conditional on it (#9133).
+                .AddSingleton<OwnNodeStoreState>()
                 // A MeshNode leaving this hub's workspace through a DataChangeRequest is a delete,
                 // so it answers to the delete-validator chain too — not to RLS alone.
                 .AddScoped<MeshWeaver.Data.Validation.IDataValidator, MeshWeaver.Graph.Security.MeshNodeDeletionDataValidator>()
@@ -600,10 +602,30 @@ public static class MeshDataSourceExtensions
         // (see IStorageAdapter.Changes / InMemoryStorageAdapter.Write) — no
         // separate fan-out from the handler.
         var written = node;
-        var write = persistence.Write(node, hub.JsonSerializerOptions)
+        var merged = false;
+        var write = persistence.SaveOwnNode(
+                hub, hub.ServiceProvider.GetService<OwnNodeStoreState>(), node, hub.JsonSerializerOptions, logger)
+            .Do(saved => merged = saved?.Merged == true)
+            .Select(saved => saved?.Row)
+            .Catch<MeshNode?, NodeDeletedUpdateRefusedException>(ex =>
+            {
+                // "Delete wins": the row is gone, so this state is not stored and must not be tried again.
+                pending?.MarkPersisted(sampled);
+                logger?.LogInformation(ex, "[SaveMeshNode] dropped the save of {Path} at version={Version}",
+                    node.Path, node.Version);
+                return Observable.Empty<MeshNode?>();
+            })
             .Do(
                 saved =>
                 {
+                    // The other hub's change and this one are both in the row, and the hub's memory takes the
+                    // row over by itself (OwnNodeSave).
+                    if (merged)
+                    {
+                        pending?.MarkPersisted(sampled);
+                        return;
+                    }
+
                     // MonotonicWriteGuard refusal contract: a refused backward write emits the
                     // STORED (winning) node, whose Version is strictly ABOVE what we wrote. The
                     // durable row is on another lineage (a second activation's clock, or this
@@ -2440,6 +2462,7 @@ public static class MeshDataSourceExtensions
         var flushed = hub.ServiceProvider.GetService<PostCommitFlushRegistry>();
         var persistence = hub.ServiceProvider.GetService<IStorageAdapter>();
         var recentlyDeleted = hub.ServiceProvider.GetService<RecentlyDeletedRegistry>();
+        var stored = hub.ServiceProvider.GetService<OwnNodeStoreState>();
         var logger = hub.ServiceProvider.GetService<ILoggerFactory>()
             ?.CreateLogger("MeshWeaver.Graph.SaveMeshNodeHandler");
         var options = hub.JsonSerializerOptions;
@@ -2459,7 +2482,8 @@ public static class MeshDataSourceExtensions
                     "[SaveMeshNode] dispose-flush adopted the store's newer committed state for {Path}: "
                     + "the reduced own-node stream was torn down before it emitted it", ownPath);
             return Observable
-                .Defer(() => FlushUnsaved(cache, pending, flushed, persistence, recentlyDeleted, options, logger))
+                .Defer(() => FlushUnsaved(
+                    hub, stored, cache, pending, flushed, persistence, recentlyDeleted, options, logger))
                 .RetryWhileClosing()
                 .Do(_ => { }, ex => ReportUnsaved(pending, ownPath, isLastFlush, ex, logger));
         }));
@@ -2604,6 +2628,7 @@ public static class MeshDataSourceExtensions
     }
 
     private static IObservable<System.Reactive.Unit> FlushUnsaved(
+        IMessageHub hub, OwnNodeStoreState? stored,
         OwnNodeCache cache, PendingOwnSave pending, PostCommitFlushRegistry? flushed,
         IStorageAdapter? persistence, RecentlyDeletedRegistry? recentlyDeleted,
         JsonSerializerOptions options, ILogger? logger)
@@ -2638,7 +2663,15 @@ public static class MeshDataSourceExtensions
 
         logger?.LogDebug("[SaveMeshNode] dispose-flush start path={Path} version={Version}",
             node.Path, node.Version);
-        return persistence.Write(node, options)
+        return persistence.SaveOwnNode(hub, stored, node, options, logger)
+            .Select(saved => saved?.Row)
+            .Catch<MeshNode?, NodeDeletedUpdateRefusedException>(ex =>
+            {
+                // The row is gone: a closing hub never brings a deleted node back.
+                logger?.LogInformation(ex, "[SaveMeshNode] dispose-flush dropped {Path} at version={Version}",
+                    node.Path, node.Version);
+                return Observable.Return<MeshNode?>(null);
+            })
             .Do(saved =>
             {
                 // Known durable from here: a later flush of this teardown writes only what is newer.

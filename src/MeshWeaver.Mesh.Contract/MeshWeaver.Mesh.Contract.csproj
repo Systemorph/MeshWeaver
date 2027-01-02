@@ -40,6 +40,8 @@
          store whose second writable provider fails part-way: only that composite's verdict may
          tombstone, and the regression drives the leg over it directly (review of #7930). -->
     <InternalsVisibleTo Include="MeshWeaver.Hosting.Test" />
+    <!-- Lives in MeshWeaver.Plugins: runs OwnNodeSave against a real PostgreSQL (#9133). -->
+    <InternalsVisibleTo Include="MeshWeaver.Hosting.PostgreSql.Test" />
     <!-- #5388: the heartbeat reads what holds the I/O pools during a ThreadPool pause
          (IoPoolRegistry.Holders), a diagnostic that is no business of an application's. -->
     <InternalsVisibleTo Include="MeshWeaver.Hosting" />

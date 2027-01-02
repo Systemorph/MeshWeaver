@@ -640,9 +640,47 @@ startup, and about 19 of 29 local runs went red.
    membership propagation between the two silos plus the old hub's deactivation. It is never permanent.
 
 So the single-writer guarantee for a node's hub holds only between membership changes on this
-directory. During a graceful leave, two hubs of one node can serve it for that window. Writes to the
-durable store still go through `MonotonicWriteGuardStorageAdapter`, so a stale writer gets a conflict
-rather than a silent overwrite. In-memory state the two hubs hold apart is not reconciled.
+directory. During a graceful leave, two hubs of one node can serve it for that window.
+
+**What becomes of the writes made in that window.** Both hubs start from the same stored version, so both
+give their first change the SAME next version. `MonotonicWriteGuardStorageAdapter` refuses only a lower
+version, so by itself it lets the second save replace the first without a trace. Therefore a node hub's save
+of its own node (`OwnNodeSave`) names the stored version its copy was built on:
+
+- **The row is unchanged:** one conditional statement, as many as before.
+- **The row moved:** it is read and the two changes are merged against their common base. Changes to
+  different members both survive. For a member changed on both sides the stored value stays, and
+  `{path}/_Activity/write-conflict-{version}` names the member. The hub then takes over the merged row.
+- **A read-only provider serves the row** and the writable store has none yet: the save is stored only if that
+  is still so. If another hub stored the first row meanwhile, the two are merged as above.
+- **The row is gone, or belongs to a node created later at the path:** nothing is written. A late save never
+  brings a deleted node back.
+- **The row keeps moving:** after five tries the save fails with an error that says the state was not saved.
+  The sampled save tries again later, as it does after a store fault.
+
+A newer stored row also never replaces a change in the hub's memory that no row contains yet: taking the row
+over waits for that change's save, which merges the two.
+This includes the hub's own merged row: when the other hub was several versions ahead, that row has a higher
+version than a change made while it was being stored, and does not contain it. If the store refuses the
+waiting save, memory keeps the change, because it is the only copy; the next save that succeeds merges it and
+the hub takes the row over (`AMergedRowKeepsTheHubsNewerChangeTest`).
+
+Every save keeps the hub's knowledge of the stored row up to date, also a flush that names no owner: the
+store's flush hook then finds the hub by the node's path. Without that, the hub would take its own row for
+another hub's and lose its next change to the same field (`AFlushThatNamesNoOwnerTest`). A storage decorator
+has to forward `WriteIfVersion` (`StorageAdapterDecoratorsForwardBatchReadGuard`).
+
+The repair of a partition root without type and content is conditional in the same way: an edit stored
+meanwhile is kept, and a root removed meanwhile is not written again.
+
+Three things this does not cover. A hub confirms a write after its bound even when the store has not answered,
+so a process that ends in that moment can still lose a confirmed change. A node whose hub never loaded or
+saved a versioned row is saved once without the condition. And writers that do not go through the node's hub,
+such as the package installer's bulk writes, use the store directly under the version guard alone; the hub's
+next save merges with what they wrote.
+
+Pinned by `WritesFromBothSidesOfADirectoryLeaveTests` (both orders), `OwnNodeSaveTest` and
+`OwnNodeSaveMergeTest`.
 
 This is a property of `LocalGrainDirectory`, the same directory decision as Part 1 above, which
 considered the directory only for pod hubs. `DistributedGrainDirectory` hands partitions over on a
