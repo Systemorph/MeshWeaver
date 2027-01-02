@@ -2034,6 +2034,17 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 EmitOnce(current);
                                 return null;
                             }
+                            // 🚨 A change of this hub that no stored row contains yet is never replaced
+                            // (#9133): its save merges the two and hands the merged row back here. Decided in
+                            // this turn, against the state the adoption would replace.
+                            var storeState = _workspace.Hub.ServiceProvider.GetService<OwnNodeStoreState>();
+                            if (!IsLaterIncarnation(updated, current, liveNodeDeleted)
+                                && storeState?.Defers(updated, current.Version) == true)
+                            {
+                                EmitOnce(current);
+                                return null;
+                            }
+                            storeState?.TookOver(updated);
                             // The adopted version IS durable — record it on the same per-path
                             // high-water HandleSaveMeshNode / FlushPendingOwnSave consult, so neither
                             // the 200 ms persistence sampler nor the dispose-time flush writes this

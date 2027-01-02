@@ -25,6 +25,17 @@ public interface IPostCommitFlush
     IObservable<bool> Flush(object committed);
 
     /// <summary>
+    /// <see cref="Flush"/> naming the hub that committed the entity. One hook serves every hub of a
+    /// mesh, and only the owner knows which stored version its copy was built on (MeshWeaver#9133), which the
+    /// write is conditional on. Owners call this one: it also holds while their hub is closing. A hook that
+    /// forwards only <see cref="Flush"/> loses nothing for a running hub: the store's hook looks the owner up.
+    /// </summary>
+    /// <param name="committed">The committed entity.</param>
+    /// <param name="owner">The services of the hub that holds and committed it.</param>
+    /// <returns>As <see cref="Flush"/>, which is also the default.</returns>
+    IObservable<bool> FlushFor(object committed, IServiceProvider owner) => Flush(committed);
+
+    /// <summary>
     /// Whether the store refused the last flush of <paramref name="live"/> and has taken nothing since, so
     /// the owner's memory is ahead of the store. A patch that changes nothing against such a state may not
     /// be acknowledged as a success (MeshWeaver#10282): it is committed and flushed like any other write,
