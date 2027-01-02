@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using MeshWeaver.Data;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
+using MeshWeaver.Reactive;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -355,8 +356,14 @@ internal static partial class PermissionEvaluator
                             .Aggregate(Permission.None, (acc, x) => acc | x.Role!.Permissions),
                         (builtIn, custom) => builtIn | custom);
 
+                // 🚨 WhenBoth, never Zip: same answer (the first value of each side, once), but no gate
+                // around the delivery. Zip forwards an error while holding its gate and takes that gate
+                // again when it is disposed. A teardown ends this fold's queries on several threads at
+                // once, so the Public leg's error held the Zip gate and waited for the SelectMany gate
+                // above, while the subject's own error held the SelectMany gate and waited, disposing
+                // this inner, for the Zip gate. Pinned by PermissionFoldTeardownLockOrderTest.
                 IObservable<Permission> withPublic = (userId != WellKnownUsers.Anonymous && userId != WellKnownUsers.Public)
-                    ? rolePerms.Zip(GetEffectivePermissionsCore(hub, nodePath, WellKnownUsers.Public, services),
+                    ? rolePerms.WhenBoth(GetEffectivePermissionsCore(hub, nodePath, WellKnownUsers.Public, services),
                         (own, pub) => own | pub)
                     : rolePerms;
 
