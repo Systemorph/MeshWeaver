@@ -212,6 +212,29 @@ verdict, one was left). Two consequences:
 `update` is still pattern 3: it writes the node its caller sent. Pinned by `TwoPatchesAtOnceBothLandTest`
 (MeshWeaver.Graph.Test).
 
+### A write that changes a page's text drops the rendering of the former text
+
+A page may store a rendering beside its text (`content.prerenderedHtml`, mirrored on the node as `preRenderedHtml`).
+A write that names only the text cannot know that. Until 2027-01-02 only `edit_content` renewed the rendering; after
+any other write the page carried its former text to every reader of the whole node (#10529).
+
+Now the owning hub settles it, in the turn that commits the write and on the merged result, whoever sent the write and
+by whichever route (`IEntityCommitCompletion`, implemented by `StoredRenderingCompletion`):
+
+- The text changed and the rendering did not: the rendering is **dropped**. Pages are rendered from their text
+  (`MarkdownBody.Render`), so nothing has to be rendered at the write.
+- The write brought its own rendering: it is kept as sent.
+- The text is the same: nothing is touched, and no further write is caused.
+
+Cells keep running: every view takes them from the text, none from the stored `codeSubmissions`, which is dropped with
+the rendering.
+
+A page stored with an outdated rendering before this keeps it until its text is next written. No page shows it, but
+`get` still returns it. `get` may not simply leave it out: instance sync reads the other portal through `get` and
+compares the whole content (`InstanceSyncService.ContentEquals`), so every page with a rendering would count as
+edited. A create, a copy and a restore take text and rendering as they come, so they can carry such a pair along.
+Pinned by `TheStoredRenderingFollowsTheTextTest`.
+
 ### A payload one closer short is repaired — and nothing else is
 
 Every JSON-taking tool body (`create`, `update`, `patch`, `delete`) passes its payload through

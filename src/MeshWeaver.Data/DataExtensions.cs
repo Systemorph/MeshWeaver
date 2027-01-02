@@ -2874,6 +2874,7 @@ public static class DataExtensions
         // The rules judged at the commit point (IEntityCommitGuard), asked in the merge turn against
         // the merged entity and the live one it replaces. Resolved here for the same reason.
         var commitGuards = hub.ServiceProvider.GetServices<MeshWeaver.Mesh.IEntityCommitGuard>().ToArray();
+        var completions = hub.ServiceProvider.GetServices<MeshWeaver.Mesh.IEntityCommitCompletion>().ToArray();
         // The writes on this store that are waiting for it to load, in arrival order (#6594).
         // Resolved on the handler's turn for the same reason as the two services above.
         var coldLane = hub.ServiceProvider.GetRequiredService<ColdStoreWriteLanes>().For(primary);
@@ -3425,6 +3426,11 @@ public static class DataExtensions
                             .Deserialize<T>(currentNode.ToJsonString(jsonOpts), jsonOpts);
                     if (merged is null)
                         throw new System.Text.Json.JsonException("Merged value deserialised to null");
+
+                    // What the patch's text no longer matches is settled on the MERGED entity
+                    // (IEntityCommitCompletion), whoever sent the patch.
+                    merged = (T)MeshWeaver.Mesh.EntityCommitCompletions.Complete(
+                        completions, collectionName, liveEntity, merged);
 
                     // 🚨 THE COMMIT POINT (IEntityCommitGuard): the merged entity against the live one
                     // it replaces, in THIS turn — after every earlier queued write has merged, and
