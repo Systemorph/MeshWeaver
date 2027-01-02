@@ -612,7 +612,7 @@ public sealed class StampedFieldDeclarationHolder(IMessageHub hub) : IDisposable
         var flush = hub.ServiceProvider.GetService<IPostCommitFlush>();
         return (access is null ? Write() : access.RunAsSystem(Write))
             .SelectMany(node => Volatile.Read(ref cleared) == 1 && flush is not null
-                ? flush.Flush(node).Take(1).Select(_ => System.Reactive.Unit.Default)
+                ? flush.FlushFor(node, hub.ServiceProvider).Take(1).Select(_ => System.Reactive.Unit.Default)
                     .DefaultIfEmpty(System.Reactive.Unit.Default)
                 : Observable.Return(System.Reactive.Unit.Default))
             .DefaultIfEmpty(System.Reactive.Unit.Default);

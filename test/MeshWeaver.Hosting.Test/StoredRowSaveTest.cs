@@ -168,6 +168,21 @@ public class StoredRowSaveTest
         leaf.Writes.Should().Equal(("a/n", false));
     }
 
+    /// <summary>
+    /// A node hub saves on the condition that the row is still the one it knows (#9133). Such a write names a stored
+    /// version, so it can never create the row and must not wait behind another row's save. One that expects no row may.
+    /// </summary>
+    [Fact]
+    public async Task TheGuardVouchesForAConditionalWrite_ThatNamesAStoredVersion()
+    {
+        var leaf = new RecordingStore();
+        IStorageAdapter guard = new MonotonicWriteGuardStorageAdapter(leaf);
+
+        await guard.WriteIfVersion(Node("n", 1), 0, Json).Should().Emit();
+        await guard.WriteIfVersion(Node("n", 2), 1, Json).Should().Emit();
+        leaf.Writes.Should().Equal(("a/n", false), ("a/n", true));
+    }
+
     private static SerialWriteLane Lane(IoPoolRegistry registry, string name)
         => registry.GetSerialLane($"pg:Postgres:{name}", registry.Get(IoPoolNames.PostgresWriteBudgetPrefix + "Postgres"));
 
@@ -199,6 +214,16 @@ public class StoredRowSaveTest
                 Writes.Add((node.Path, StoredRowSave.Covers(node.Path)));
                 Rows[node.Path] = node;
                 return Answered<MeshNode?>(node);
+            });
+
+        public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)
+            => Observable.Defer(() =>
+            {
+                Writes.Add((node.Path, StoredRowSave.Covers(node.Path)));
+                var applies = (Rows.GetValueOrDefault(node.Path)?.Version ?? 0) == expectedVersion;
+                if (applies)
+                    Rows[node.Path] = node;
+                return Answered<bool?>(applies);
             });
 
         public IObservable<string> Delete(string path)

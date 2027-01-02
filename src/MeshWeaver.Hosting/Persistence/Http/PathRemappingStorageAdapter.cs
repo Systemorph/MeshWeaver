@@ -113,6 +113,10 @@ public sealed class PathRemappingStorageAdapter : IStorageAdapter
         => _inner.Write(RemapNode(node), options);
 
     /// <inheritdoc />
+    public IObservable<bool?> WriteIfVersion(MeshNode node, long expectedVersion, JsonSerializerOptions options)
+        => _inner.WriteIfVersion(RemapNode(node), expectedVersion, options);
+
+    /// <inheritdoc />
     public IObservable<string> Delete(string path)
         => _inner.Delete(Remap(path));
 
