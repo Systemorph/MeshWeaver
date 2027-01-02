@@ -1,6 +1,14 @@
+using System.Reactive.Linq;
+using System.Reflection;
 using System.Text.Json;
 using MeshWeaver.Fixture;
+using MeshWeaver.Hosting.Persistence;
 using MeshWeaver.Mesh;
+using MeshWeaver.Mesh.Services;
+using MeshWeaver.Mesh.Threading;
+using MeshWeaver.Messaging;
+using MeshWeaver.Messaging.Serialization;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace MeshWeaver.Hosting.Test;
@@ -54,6 +62,93 @@ public class OwnNodeSaveMergeTest
         conflicts.Should().BeEmpty();
         node!.Category.Should().BeNull();
         node.Name.Should().Be("theirs");
+    }
+
+    /// <summary>The hub still runs an older build of the content type: a field only the newer build knows is
+    /// kept, because the merged state is what gets stored.</summary>
+    [Fact]
+    public void AFieldTheHubsBuildDoesNotKnow_IsKept()
+    {
+        var options = OfAnOlderBuild();
+        MeshNode With(MeshNode node, string content) =>
+            node with { Content = JsonSerializer.Deserialize<JsonElement>(content) };
+        const string before = """{"$type":"OlderBuild","source":"v1"}""";
+
+        var (node, _) = OwnNodeSave.Merge(
+            With(Node(1), before), With(Node(2, name: "theirs"), before),
+            With(Node(2), """{"$type":"OlderBuild","source":"v2","added":[1,2,3]}"""), options);
+
+        var stored = JsonSerializer.SerializeToElement(node!.Content, options);
+        stored.GetProperty("source").GetString().Should().Be("v2");
+        stored.TryGetProperty("added", out _).Should().BeTrue($"the change carried it: {stored}");
+    }
+
+    /// <summary>The other hub runs the newer build and stored a field this hub's build does not know. This hub
+    /// saves a change of its own over that row: the field is still in the file afterwards. The store types what
+    /// it reads, on a thread of its own, so the read itself has to keep the field.</summary>
+    /// <param name="caching">The store that serves files from a snapshot, or the plain one.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFieldOnlyTheStoredRowHas_IsKept(bool caching)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var options = OfAnOlderBuild();
+        var directory = Directory.CreateTempSubdirectory("mw-own-node-save-").FullName;
+        using var pools = new IoPoolRegistry();
+        try
+        {
+            IStorageAdapter store = caching
+                ? new CachingStorageAdapter(directory, pools)
+                : new FileSystemStorageAdapter(directory, pools);
+            MeshNode With(MeshNode node, string content) =>
+                node with { NodeType = "Story", Content = JsonSerializer.Deserialize<JsonElement>(content) };
+            var loaded = Node(1) with { NodeType = "Story", Content = new OlderBuild { Source = "v1" } };
+            var hub = new OwnNodeStoreState();
+            hub.TookOver(loaded);
+            await store.Write(
+                With(Node(2), """{"$type":"OlderBuild","source":"v1","added":[1,2,3]}"""), Options).FirstAsync().Await(ct);
+
+            await store.SaveOwnNode(hub, loaded with { Version = 2, Name = "mine" }, options, null, _ => { })
+                .FirstAsync().Await(ct);
+
+            var row = await store.Read("space/Doc", Options).FirstAsync().Await(ct);
+            row!.Name.Should().Be("mine");
+            var content = JsonSerializer.SerializeToElement(row.Content, Options);
+            content.TryGetProperty("added", out var added).Should().BeTrue($"the row had it: {content}");
+            added.GetArrayLength().Should().Be(3);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>The options of a hub that still runs the older build of <see cref="OlderBuild"/>.</summary>
+    private static JsonSerializerOptions OfAnOlderBuild()
+    {
+        var types = MessageHubExtensions.CreateTypeRegistry();
+        types.WithType(typeof(OlderBuild), nameof(OlderBuild));
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        options.Converters.Add(new ObjectPolymorphicConverter(
+            types, NullLogger<ObjectPolymorphicConverter>.Instance,
+            contentTypeRegistry: DispatchProxy.Create<IMeshContentTypeRegistry, ANewerBuildIsDue>()));
+        return options;
+    }
+
+    /// <summary>The content type as the hub's build declares it.</summary>
+    public record OlderBuild
+    {
+        /// <summary>The only field this build knows.</summary>
+        public string? Source { get; init; }
+    }
+
+    /// <summary>Says of every type that a newer build of it is known.</summary>
+    public class ANewerBuildIsDue : DispatchProxy
+    {
+        /// <inheritdoc />
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+            => method!.ReturnType == typeof(bool) ? method.Name == nameof(IMeshContentTypeRegistry.IsSuperseded) : null;
     }
 
     /// <summary>A newer row waits while a change is unsaved, and is handed out once that change is stored.</summary>
