@@ -1060,4 +1060,15 @@ public class ControlLaneTest(ITestOutputHelper output) : MonolithMeshTestBase(ou
             return reading.Rows.FirstOrDefault(r => r.Path == path)?.ContentAs<ControlLaneRecord>(Mesh.JsonSerializerOptions);
         }
     }
+
+    /// <summary>#9206: a report added to the record after the one that ended the request does not take the end back.</summary>
+    [Theory]
+    [InlineData(ControlLaneStatus.Accepted, ControlLaneStatus.Planned, ControlLaneStatus.Planned)]
+    [InlineData(ControlLaneStatus.Progress, ControlLaneStatus.Done, ControlLaneStatus.Done)]
+    [InlineData(ControlLaneStatus.Done, ControlLaneStatus.Progress, ControlLaneStatus.Done)]
+    [InlineData(ControlLaneStatus.Failed, ControlLaneStatus.Planned, ControlLaneStatus.Failed)]
+    [InlineData(ControlLaneStatus.Done, ControlLaneStatus.Failed, ControlLaneStatus.Failed)]
+    [InlineData(ControlLaneStatus.Progress, null, ControlLaneStatus.Progress)]
+    public void AnEndIsNotTakenBackByAnEarlierReport(string stored, string? reported, string expected) =>
+        ControlLaneStatus.After(stored, reported).Should().Be(expected);
 }

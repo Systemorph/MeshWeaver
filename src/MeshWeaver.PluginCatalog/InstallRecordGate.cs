@@ -587,7 +587,8 @@ public static class InstallRecordGate
                 .Take(1)
                 .Select(_ => Unit.Default);
         return access.RunAsSystem(() => issuer.GetMeshNodeStream(path)
-                .Update<PackageManifest>(current => current with
+                // Under its own key, so it may be added again on newer state (#9206).
+                .UpdateAtomic<PackageManifest>(current => current with
                 {
                     RecordFacts = (current.RecordFacts ?? ImmutableDictionary<string, PackageRecordFact>.Empty).SetItem(key, fact),
                 }))
