@@ -58,7 +58,11 @@ public sealed class ModuleShelfLines : IDisposable
         this.configuredRoot = string.IsNullOrWhiteSpace(configuredRoot) ? null : configuredRoot.Trim();
         OwnLine = ownLine;
         this.create = create ?? (tree => new ModuleLandingService(
-            loggerFactory?.CreateLogger<ModuleLandingService>(), tree) { ReadPool = own.ReadPool });
+            loggerFactory?.CreateLogger<ModuleLandingService>(), tree)
+            {
+                ReadPool = own.ReadPool,
+                ServesPreviousListWhileReading = own.ServesPreviousListWhileReading,
+            });
     }
 
     /// <summary>The line this process's own landing service shelves for, or null when unknown.</summary>
