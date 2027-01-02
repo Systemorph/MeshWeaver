@@ -91,6 +91,22 @@ public class OwnNodeSaveTest
         takenOver!.Version.Should().Be(3, "the later hub takes the merged row over");
     }
 
+    /// <summary>A change sent as data keeps the time and author of the state it was made on. Two hubs then give
+    /// different changes the same version AND the same stamp: the other hub's row is not this hub's own.</summary>
+    [Fact]
+    public async Task ChangesThatKeepTheStampOfTheirBase_AreToldApartByContent()
+    {
+        var stored = Node(1);
+        var (old, @new) = await TwoHubsOf(stored);
+        await Save(@new, stored with { Version = 2, Category = "new" });
+
+        await Save(old, stored with { Version = 2, Name = "old" });
+
+        var row = await Row();
+        row!.Name.Should().Be("old");
+        row.Category.Should().Be("new");
+    }
+
     /// <summary>The same member: the stored value stays, and the record names the member.</summary>
     [Fact]
     public async Task TheSameMember_LeavesAConflictRecord()

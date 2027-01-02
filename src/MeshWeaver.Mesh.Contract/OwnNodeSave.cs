@@ -28,7 +28,9 @@ internal sealed class OwnNodeStoreState
 
     /// <param name="Written">The node a conditional write carried.</param>
     /// <param name="Reference">The own state it contains.</param>
-    private sealed record Attempt(MeshNode Written, MeshNode Reference);
+    /// <param name="OwnStamp">False when the node still carries the stamp of the state it was made on, as a
+    /// change sent as data does. Another hub's change can then have the same stamp, and only the content tells.</param>
+    private sealed record Attempt(MeshNode Written, MeshNode Reference, bool OwnStamp);
 
     private const int MaxAttempts = 16;
     private readonly object gate = new();
@@ -92,7 +94,10 @@ internal sealed class OwnNodeStoreState
     {
         lock (gate)
         {
-            attempts = attempts.Add(new Attempt(written, reference));
+            attempts = attempts.Add(new Attempt(
+                written, reference, known is null
+                || StorageIncarnation.Normalize(written.LastModified)
+                    != StorageIncarnation.Normalize(known.Reference.LastModified)));
             if (attempts.Count > MaxAttempts)
                 attempts = attempts.RemoveAt(0);
         }
@@ -104,7 +109,7 @@ internal sealed class OwnNodeStoreState
         ImmutableList<Attempt> sent;
         lock (gate)
             sent = attempts;
-        var match = sent.LastOrDefault(a => OwnNodeSave.IsSameWrite(a.Written, row, options));
+        var match = sent.LastOrDefault(a => OwnNodeSave.IsSameWrite(a.Written, row, options, a.OwnStamp));
         diverged = match is not null && !ReferenceEquals(match.Written, match.Reference);
         return match?.Reference;
     }
@@ -307,9 +312,14 @@ internal static class OwnNodeSave
 
     /// <summary>Whether <paramref name="row"/> is the row <paramref name="written"/> produced: the same
     /// version with the same stamp, or the same content. The stamp is compared at the precision stores keep.</summary>
-    internal static bool IsSameWrite(MeshNode written, MeshNode row, JsonSerializerOptions options)
+    /// <param name="written">The node a write carried.</param>
+    /// <param name="row">The stored row.</param>
+    /// <param name="options">The hub's serializer options.</param>
+    /// <param name="trustStamp">False when another writer can have produced the same stamp.</param>
+    internal static bool IsSameWrite(
+        MeshNode written, MeshNode row, JsonSerializerOptions options, bool trustStamp = true)
         => written.Version == row.Version
-           && ((written.LastModified != default
+           && ((trustStamp && written.LastModified != default
                 && StorageIncarnation.Normalize(written.LastModified) == StorageIncarnation.Normalize(row.LastModified)
                 && string.Equals(written.LastModifiedBy, row.LastModifiedBy, StringComparison.Ordinal))
                || JsonNode.DeepEquals(WithoutStamps(written, options), WithoutStamps(row, options)));
