@@ -70,6 +70,7 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
     private readonly ConcurrentDictionary<string, FaultSwitch> _deleteFaults = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _unreachableWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _lostAnswers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, FaultSwitch> _answerHolds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FaultSwitch> _judgedWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _lostConditionalWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ReplaySubject<bool>> _conditionalDeleteResults = new(StringComparer.OrdinalIgnoreCase);
@@ -181,6 +182,19 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
         _lostConditionalWrites[key] = conditionalWrites;
         return _lostAnswers.GetOrAdd(key, k => new FaultSwitch($"{Name}: lose the answer of a write of {k}",
             s => _lostAnswers.TryRemove(new KeyValuePair<string, FaultSwitch>(k, s))));
+    }
+
+    /// <summary>
+    /// From now on, a conditional write (<c>WriteIfVersion</c>) of <paramref name="path"/> that the store TAKES
+    /// is stored and announced at once, and its answer waits until the returned switch is released. A refusal is
+    /// answered at once. Each held answer is an arrival on the switch.
+    /// </summary>
+    /// <param name="path">The node path whose answers to hold.</param>
+    public FaultSwitch HoldWriteAnswers(string path)
+    {
+        var key = Norm(path);
+        return _answerHolds.GetOrAdd(key, k => new FaultSwitch($"{Name}: hold the answers of writes of {k}",
+            s => _answerHolds.TryRemove(new KeyValuePair<string, FaultSwitch>(k, s))));
     }
 
     /// <summary>
@@ -547,7 +561,10 @@ public sealed class FaultInjectingStorageAdapter : IStorageAdapter
                 return Observable.Throw<bool?>(new InvalidOperationException(
                     $"{Name}: injected fault — the conditional write of {node.Path} could not reach the store"));
             }
-            return HeldWrite(node, () => _inner.WriteIfVersion(node, expectedVersion, options));
+            return HeldWrite(node, () => _inner.WriteIfVersion(node, expectedVersion, options))
+                .SelectMany(taken => taken == true && _answerHolds.TryGetValue(Norm(node.Path), out var answers)
+                    ? answers.Gate(Observable.Return(taken), $"answer of WriteIfVersion {node.Path} v{node.Version}")
+                    : Observable.Return(taken));
         });
 
     /// <inheritdoc />
