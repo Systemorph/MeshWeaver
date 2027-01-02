@@ -54,6 +54,98 @@ public static class MarkdownBody
         if (node is null)
             return null;
 
+        var (markdown, content) = Source(node);
+        if (markdown is not null)
+            return MarkdownViewLogic.Render(markdown, node.Path, node.Path).Html;
+
+        if (!string.IsNullOrWhiteSpace(node.PreRenderedHtml))
+            return node.PreRenderedHtml;
+        var cached = StringMember(content, RenderingMember);
+        return string.IsNullOrWhiteSpace(cached) ? null : cached;
+    }
+
+    private const string RenderingMember = "prerenderedHtml";
+
+    /// <summary>
+    /// <paramref name="after"/> without a stored rendering that belongs to the text
+    /// <paramref name="before"/> had (Systemorph/MeshWeaver#10529). When a write changes the text and
+    /// leaves a rendering as it was, that rendering — in the content, and its mirror
+    /// <see cref="MeshNode.PreRenderedHtml"/> — is dropped, together with the code list taken from the
+    /// same parse. A rendering the write itself brought is kept.
+    ///
+    /// <para>Dropped, not made anew: every page is rendered from its text (<see cref="Render"/>), so a
+    /// new one would cost a parse per keystroke of an autosave and be read by nobody. And dropping is
+    /// right whatever else was merged into the text, which a rendering of one writer's version is not.</para>
+    /// </summary>
+    /// <param name="before">The node the write replaces.</param>
+    /// <param name="after">The node the write produced.</param>
+    /// <returns><paramref name="after"/> itself when the text is the same or no rendering is stored.</returns>
+    public static MeshNode WithoutOutdatedRendering(MeshNode before, MeshNode after)
+    {
+        var rendering = StoredRendering(after.Content);
+        if (rendering is null && after.PreRenderedHtml is null
+            || string.Equals(Source(before).Markdown, Source(after).Markdown, StringComparison.Ordinal))
+            return after;
+        if (rendering is not null && string.Equals(rendering, StoredRendering(before.Content), StringComparison.Ordinal))
+        {
+            after = after with { Content = WithoutRendering(after.Content) };
+            rendering = null;
+        }
+        return after.PreRenderedHtml is not null
+               && string.Equals(after.PreRenderedHtml, before.PreRenderedHtml, StringComparison.Ordinal)
+            ? after with { PreRenderedHtml = rendering }
+            : after;
+    }
+
+    /// <summary>
+    /// The node without its stored rendering when it has the text itself; a node that has ONLY a
+    /// rendering is returned as it is. For a reader that hands out the whole node and must not pass on
+    /// a rendering nobody has checked against the text.
+    /// </summary>
+    /// <param name="node">The node as read.</param>
+    /// <returns>The node to hand out.</returns>
+    public static MeshNode WithoutStoredRendering(MeshNode node)
+    {
+        var hasRendering = StoredRendering(node.Content) is not null;
+        return !hasRendering && node.PreRenderedHtml is null || Source(node).Markdown is null
+            ? node
+            : node with { Content = hasRendering ? WithoutRendering(node.Content) : node.Content, PreRenderedHtml = null };
+    }
+
+    // Only the shapes a page is stored in: this runs on every commit of every node, so a typed record
+    // of another module is never looked into.
+    private static string? StoredRendering(object? content) => content switch
+    {
+        MarkdownContent markdown => markdown.PrerenderedHtml,
+        JsonElement or JsonObject => StringMember(content, RenderingMember),
+        _ => null,
+    };
+
+    private static object? WithoutRendering(object? content)
+    {
+        switch (content)
+        {
+            case MarkdownContent markdown:
+                return markdown with { PrerenderedHtml = null, CodeSubmissions = null };
+            case JsonElement element:
+                return JsonSerializer.SerializeToElement(WithoutRendering(JsonObject.Create(element)));
+            case JsonObject json:
+                var copy = json.DeepClone().AsObject();
+                foreach (var member in copy.Select(member => member.Key)
+                             .Where(key => key.Equals(RenderingMember, StringComparison.OrdinalIgnoreCase)
+                                           || key.Equals("codeSubmissions", StringComparison.OrdinalIgnoreCase))
+                             .ToArray())
+                    copy.Remove(member);
+                return copy;
+            default:
+                return content;
+        }
+    }
+
+    /// <summary>The authored text of a node, or null when it stores none, with the content it was read from
+    /// (a Space stored as a serialized string is opened first).</summary>
+    private static (string? Markdown, object? Content) Source(MeshNode node)
+    {
         var content = node.Content;
         var isSpace = string.Equals(node.NodeType, "Space", StringComparison.OrdinalIgnoreCase);
         if (isSpace)
@@ -86,13 +178,7 @@ public static class MarkdownBody
                 ? StringMember(content, "body") ?? StringMember(content, "content")
                 : StringMember(content, "content") ?? StringMember(content, "body"),
         };
-        if (markdown is not null)
-            return MarkdownViewLogic.Render(markdown, node.Path, node.Path).Html;
-
-        if (!string.IsNullOrWhiteSpace(node.PreRenderedHtml))
-            return node.PreRenderedHtml;
-        var cached = StringMember(content, "prerenderedHtml");
-        return string.IsNullOrWhiteSpace(cached) ? null : cached;
+        return (markdown, content);
     }
 
     private static string? StringMember(object? content, string name) => content switch

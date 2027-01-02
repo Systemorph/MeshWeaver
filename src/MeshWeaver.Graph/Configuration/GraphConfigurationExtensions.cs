@@ -479,6 +479,10 @@ public static class GraphConfigurationExtensions
                 // an owner meets, at the commit point (IEntityCommitGuard). Stateless. See PolicyCommitGuard.
                 services.AddSingleton<MeshWeaver.Mesh.IEntityCommitGuard, Security.PolicyCommitGuard>();
 
+                // A page's stored rendering never outlives the text it was made from, whichever route
+                // changes the text. See StoredRenderingCompletion.
+                services.AddSingleton<MeshWeaver.Mesh.IEntityCommitCompletion, StoredRenderingCompletion>();
+
                 // An API token's principal is bound to the caller that writes it, at the commit point
                 // every routed write meets. See ApiTokenPrincipalBinding.
                 services.AddSingleton<MeshWeaver.Mesh.IEntityCommitGuard, Security.ApiTokenPrincipalCommitGuard>();

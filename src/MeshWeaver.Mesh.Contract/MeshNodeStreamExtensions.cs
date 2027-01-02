@@ -1877,6 +1877,8 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
             var commitGuards = adoptPersisted
                 ? []
                 : _workspace.Hub.ServiceProvider.GetServices<MeshWeaver.Mesh.IEntityCommitGuard>().ToArray();
+            var completions = _workspace.Hub.ServiceProvider
+                .GetServices<MeshWeaver.Mesh.IEntityCommitCompletion>().ToArray();
 
             // 🚨 Single-emit guard shared by the post-write stream echo AND the no-op
             // short-circuit below. Without it a no-op write would either hang (echo never
@@ -2120,6 +2122,7 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                             // busy node as idle. Stamped after the no-op gate, so an unchanged node is
                             // still not touched; never for an adoption, which is not a change.
                             updated = ApplyAuditStamp(current, updated, auditContext, out _);
+                            updated = (MeshNode)completions.Complete(nameof(MeshNode), current, updated);
                             updated = updated with
                             {
                                 Version = MeshNode.NextVersion(Math.Max(current.Version, updated.Version))
@@ -2377,6 +2380,8 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                 .GetService<MeshWeaver.Messaging.AccessService>();
             var capturedContextAtEntry = accessServiceAtEntry?.Context
                 ?? accessServiceAtEntry?.CircuitContext;
+            var completions = _workspace.Hub.ServiceProvider
+                .GetServices<MeshWeaver.Mesh.IEntityCommitCompletion>().ToArray();
 
             // 🚨 Sanctioned escape hatch (cache/bypass write path) — route through the
             // internal unchecked overload; the public GetRemoteStream<MeshNode> warns.
@@ -2710,6 +2715,14 @@ public sealed class MeshNodeStreamHandle : IObservable<MeshNode>
                                 // cannot affect any other key. (`updatedNode` is deliberately left
                                 // pre-stamp — nothing reads it past this point.)
                                 StampAuditFields(patch, currentNode, updated, jsonOpts);
+
+                            // The owner completes the merged node when it commits (IEntityCommitCompletion).
+                            // The same step here keeps THIS hub's copy, which the next queued write may be
+                            // diffed against, equal to what the owner will hold. It is not part of the
+                            // patch: the owner decides on the merged result, where another writer's change
+                            // to the same derived value is no conflict.
+                            if (repeated is null)
+                                updated = (MeshNode)completions.Complete(nameof(MeshNode), current, updated);
 
                             var patchJson = patch.ToJsonString(jsonOpts);
                             diagLogger?.LogDebug(

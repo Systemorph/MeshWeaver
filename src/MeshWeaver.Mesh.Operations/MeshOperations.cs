@@ -442,6 +442,10 @@ public partial class MeshOperations
                     // nor a global admin — the User node is world-readable, so its content reaches
                     // every authenticated caller (issue #471). Non-User nodes pass through unchanged.
                     return UserPiiRedaction.RedactEmailForReader(hub, node, caller)
+                        // A page carries its text and, often, a stored rendering of it. An agent reads the
+                        // text; the rendering only repeats it, or — on a node stored before #10529 —
+                        // says what the page USED to say.
+                        .Select(MarkdownBody.WithoutStoredRendering)
                         .SelectMany(readable => LookupCompilationError(readable)
                             .Select(compileError => compileError != null
                                 ? ToolAnswerJson.Serialize(

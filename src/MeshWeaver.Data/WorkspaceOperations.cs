@@ -374,6 +374,18 @@ public static class WorkspaceOperations
                                 {
                                     GetKey = g.Key.TypeSource!.TypeDefinition.GetKey
                                 });
+                            // A change that left a derived value of the former entity behind is settled
+                            // here, as on the two other commit turns (IEntityCommitCompletion).
+                            var completions = stream.Host.ServiceProvider
+                                .GetServices<MeshWeaver.Mesh.IEntityCommitCompletion>().ToArray();
+                            if (completions.Length > 0)
+                                foreach (var (key, candidate) in instances.Instances)
+                                {
+                                    var completed = MeshWeaver.Mesh.EntityCommitCompletions.Complete(completions,
+                                        g.Key.TypeSource!.CollectionName, current?.Instances.GetValueOrDefault(key), candidate);
+                                    if (!ReferenceEquals(completed, candidate))
+                                        instances = instances with { Instances = instances.Instances.SetItem(key, completed) };
+                                }
                             // 🚨 THE COMMIT POINT (IEntityCommitGuard), the data-change half: each
                             // entity exactly as it is about to commit, against the one this store
                             // holds under its key, in the apply turn. A refused entity commits
