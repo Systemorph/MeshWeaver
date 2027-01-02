@@ -668,7 +668,7 @@ public static class InstanceGrantAdminSettingsTab
             host.Localize("instanceGrants.lastSeen.offline", "{0}", "{1}"));
         return Controls.Stack
             .WithView(Controls.Title(host.Localize("instanceGrants.registered"), 3))
-            .WithView(GrantRowsFeed(host, zoneId, wording)
+            .WithView(GrantRowsFeed(host.Hub, zoneId, wording)
                 .BindGrid(ListDataId, host.Localize("instanceGrants.noInstances"),
                     message => $"{host.Localize("instanceGrants.error.failed")} {message}")
                 .WithColumn(new PropertyColumnControl<string>
@@ -693,13 +693,13 @@ public static class InstanceGrantAdminSettingsTab
 
     /// <summary>The feed half of the instance list: every registered instance as a row, live, most
     /// recently seen first (Doc/Architecture/InstanceTelemetry). Builds no control.</summary>
-    /// <param name="host">The rendering host.</param>
+    /// <param name="hub">The rendering host's hub - the only part of the host the feed reads, so a test drives this very method.</param>
     /// <param name="zoneId">The viewer's IANA zone, resolved on the render turn; <c>null</c> renders UTC.</param>
     /// <param name="wording">The viewer's three last-seen sentences, resolved on the render turn.</param>
-    internal static IObservable<IReadOnlyList<GrantRow>> GrantRowsFeed(LayoutAreaHost host, string? zoneId, LastSeenStrings wording)
+    internal static IObservable<IReadOnlyList<GrantRow>> GrantRowsFeed(IMessageHub hub, string? zoneId, LastSeenStrings wording)
     {
-        var options = host.Hub.JsonSerializerOptions;
-        var instances = host.Hub.ServiceProvider.GetRequiredService<IMeshService>()
+        var options = hub.JsonSerializerOptions;
+        var instances = hub.ServiceProvider.GetRequiredService<IMeshService>()
             .Query<MeshNode>(new MeshQueryRequest
             {
                 // Instances live under whichever user registered them (#3202 — see above).
