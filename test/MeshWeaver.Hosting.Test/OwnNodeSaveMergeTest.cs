@@ -124,6 +124,55 @@ public class OwnNodeSaveMergeTest
         }
     }
 
+    /// <summary>The other hub's row with such a field is reported while this hub's save is being answered, and is
+    /// read again afterwards. The hub takes the field over, and its next ordinary save still writes it.</summary>
+    [Fact]
+    public async Task AFieldOnlyAWaitingRowHas_IsKeptByTheNextSave()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var options = OfAnOlderBuild();
+        var directory = Directory.CreateTempSubdirectory("mw-own-node-save-").FullName;
+        using var pools = new IoPoolRegistry();
+        try
+        {
+            var store = DispatchProxy.Create<IStorageAdapter, OwnNodeSaveTest.RecordingStore>();
+            var calls = (OwnNodeSaveTest.RecordingStore)(object)store;
+            calls.Inner = new FileSystemStorageAdapter(directory, pools);
+            var loaded = Node(1) with { NodeType = "Story", Content = new OlderBuild { Source = "v1" } };
+            await calls.Inner.Write(loaded, options).FirstAsync().Await(ct);
+            var hub = new OwnNodeStoreState();
+            hub.TookOver(loaded);
+            var mine = loaded with { Version = 2, Name = "mine" };
+            var other = mine with
+            {
+                Version = 3,
+                Content = JsonSerializer.Deserialize<JsonElement>("""{"$type":"OlderBuild","source":"v1","added":[1,2,3]}"""),
+            };
+            calls.After = _ =>
+            {
+                calls.After = null;
+                hub.Defers(other, heldVersion: 2).Should().BeTrue("version 2 is not confirmed yet");
+                return calls.Inner.Write(other, Options);
+            };
+            var takenOver = new TaskCompletionSource<MeshNode>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await store.SaveOwnNode(hub, mine, options, null, row => takenOver.TrySetResult(row)).FirstAsync().Await(ct);
+            var held = await takenOver.Task.WaitAsync(ct);
+            hub.TookOver(held);
+
+            await store.SaveOwnNode(hub, held with { Version = 4, Name = "mine again" }, options, null, _ => { })
+                .FirstAsync().Await(ct);
+
+            var row = await calls.Inner.Read("space/Doc", Options).FirstAsync().Await(ct);
+            row!.Name.Should().Be("mine again");
+            var content = JsonSerializer.SerializeToElement(row.Content, Options);
+            content.TryGetProperty("added", out _).Should().BeTrue($"the other hub stored it: {content}");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     /// <summary>The options of a hub that still runs the older build of <see cref="OlderBuild"/>.</summary>
     private static JsonSerializerOptions OfAnOlderBuild()
     {

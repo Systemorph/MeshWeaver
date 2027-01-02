@@ -205,7 +205,7 @@ internal static class OwnNodeSave
                 return;
             // A row waited for this save. It is read again: the one that was reported contains this save only if
             // the store holds it, which is not certain when another provider reported it or the store was set back.
-            storage.Read(mine.Path, options).Take(1).Subscribe(
+            storage.Read(mine.Path, LosslessRead.Of(options)).Take(1).Subscribe(
                 row =>
                 {
                     if (row is not null && row.Version > rowVersion)
