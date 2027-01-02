@@ -179,22 +179,4 @@ public class TheStoredRenderingFollowsTheTextTest(ITestOutputHelper output) : Mo
         html.Should().Contain("The latest words");
         node.PreRenderedHtml.Should().Be(html);
     }
-
-    /// <summary>A page that was already stored with an outdated rendering: an agent reading it gets the text alone.</summary>
-    [Fact(Timeout = 180_000)]
-    public async Task Get_AnswersTheTextWithoutAStoredRendering()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        var id = "stale" + Guid.NewGuid().ToString("N")[..8];
-        await NodeFactory.CreateNode(new MeshNode(id, TestPartition)
-            {
-                Name = "Page", NodeType = "Markdown", State = MeshNodeState.Active, PreRenderedHtml = OldHtml,
-                Content = new MarkdownContent { Content = NewText, PrerenderedHtml = OldHtml },
-            })
-            .Take(1).Should().Within(Budget).Emit("the page must exist first", cancellationToken: ct);
-
-        var answer = await Ops.Get($"{TestPartition}/{id}").FirstAsync().Timeout(Budget).Await(ct);
-
-        answer.Should().Contain(NewText).And.NotContain("former");
-    }
 }

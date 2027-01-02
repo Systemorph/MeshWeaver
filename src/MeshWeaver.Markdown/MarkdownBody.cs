@@ -97,21 +97,6 @@ public static class MarkdownBody
             : after;
     }
 
-    /// <summary>
-    /// The node without its stored rendering when it has the text itself; a node that has ONLY a
-    /// rendering is returned as it is. For a reader that hands out the whole node and must not pass on
-    /// a rendering nobody has checked against the text.
-    /// </summary>
-    /// <param name="node">The node as read.</param>
-    /// <returns>The node to hand out.</returns>
-    public static MeshNode WithoutStoredRendering(MeshNode node)
-    {
-        var hasRendering = StoredRendering(node.Content) is not null;
-        return !hasRendering && node.PreRenderedHtml is null || Source(node).Markdown is null
-            ? node
-            : node with { Content = hasRendering ? WithoutRendering(node.Content) : node.Content, PreRenderedHtml = null };
-    }
-
     // Only the shapes a page is stored in: this runs on every commit of every node, so a typed record
     // of another module is never looked into.
     private static string? StoredRendering(object? content) => content switch

@@ -226,9 +226,14 @@ by whichever route (`IEntityCommitCompletion`, implemented by `StoredRenderingCo
 - The write brought its own rendering: it is kept as sent.
 - The text is the same: nothing is touched, and no further write is caused.
 
-A page stored with an outdated rendering before this keeps it until its text is next written. No page shows it, and
-`get` answers a node that has a text without the stored rendering. A create, a copy and a restore take text and
-rendering as they come, so they can carry such a pair along. Pinned by `TheStoredRenderingFollowsTheTextTest`.
+Cells keep running: every view takes them from the text, none from the stored `codeSubmissions`, which is dropped with
+the rendering.
+
+A page stored with an outdated rendering before this keeps it until its text is next written. No page shows it, but
+`get` still returns it. `get` may not simply leave it out: instance sync reads the other portal through `get` and
+compares the whole content (`InstanceSyncService.ContentEquals`), so every page with a rendering would count as
+edited. A create, a copy and a restore take text and rendering as they come, so they can carry such a pair along.
+Pinned by `TheStoredRenderingFollowsTheTextTest`.
 
 ### A payload one closer short is repaired — and nothing else is
 
