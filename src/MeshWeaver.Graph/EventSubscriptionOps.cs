@@ -100,7 +100,7 @@ public static class EventSubscriptionOps
 
     /// <summary>Adds <paramref name="path"/> to <paramref name="userId"/>'s pinned dashboard list (idempotent).</summary>
     public static IObservable<MeshNode> Pin(IMessageHub hub, string userId, string path)
-        => hub.GetWorkspace().GetMeshNodeStream(userId).Update(node =>
+        => hub.GetWorkspace().GetMeshNodeStream(userId).UpdateAtomic(node =>
         {
             if (node.Content is not User user)
                 return node;

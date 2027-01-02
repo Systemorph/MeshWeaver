@@ -41,6 +41,18 @@ public record PatchDataRequest(WorkspaceReference Reference, RawJson Patch)
     /// nothing is ever refused, so the member has no effect.</para>
     /// </summary>
     public bool AllOrNothing { get; init; }
+
+    /// <summary>
+    /// Set on the REPEAT of a write that a later write of the same writer has overtaken
+    /// (MeshWeaver#9206): the entity version the write was based on when it was first sent. The owner
+    /// applies the patch only while the entity is still at that version. Once anything newer was applied,
+    /// a repeat that the entity already holds changes nothing, and any other repeat is refused as a whole
+    /// with <see cref="MeshNodeErrorCode.Conflict"/> — an earlier write never replaces a later one.
+    /// <para>The version decides, not the field values: a field changed and changed back looks untouched
+    /// by its value. <c>null</c> for every first attempt. An owner built before this member ignores it and
+    /// merges the patch against <see cref="BaseValues"/>.</para>
+    /// </summary>
+    public long? RepeatOfVersion { get; init; }
 }
 
 /// <summary>

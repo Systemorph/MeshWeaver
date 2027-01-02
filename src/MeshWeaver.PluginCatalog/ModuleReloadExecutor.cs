@@ -846,10 +846,17 @@ public sealed class ModuleReloadAgent
             SwapFailure = swapFailure,
         };
         return access.RunAsSystem(() => meshHub.GetMeshNodeStream(path)
-                .Update<ModuleReloadRequest>(current => current with { Replicas = current.Replicas.SetItem(process, report) }))
+                .UpdateAtomic<ModuleReloadRequest>(current => WithReport(current, report)))
             .Take(1)
             .Select(_ => Unit.Default);
     }
+
+    /// <summary>The request with <paramref name="report"/> under its process's key. Added again after a later report of
+    /// the same process (#9206), the earlier one leaves that in place. Pure.</summary>
+    internal static ModuleReloadRequest WithReport(ModuleReloadRequest current, ModuleReloadReplica report) =>
+        current.Replicas.TryGetValue(report.Process, out var held) && held.ReportedAt > report.ReportedAt
+            ? current
+            : current with { Replicas = current.Replicas.SetItem(report.Process, report) };
 }
 
 /// <summary>What <see cref="ModuleReloadExecutor.ResolveAndLand"/> answers: one row per module, or why nothing could be resolved.</summary>

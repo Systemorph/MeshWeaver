@@ -36,6 +36,15 @@ public interface IPostCommitFlush
     bool WasRefused(object live) => false;
 
     /// <summary>
+    /// The storage write of <paramref name="live"/> that is still running, or <c>null</c> when none is
+    /// known. Emits once: <c>true</c> when the store took it, <c>false</c> when it did not. A patch that
+    /// changes nothing relies on that write, so it is answered with its outcome (MeshWeaver#9206).
+    /// </summary>
+    /// <param name="live">The entity as the owner holds it.</param>
+    /// <returns>The pending outcome. The default is <c>null</c>: a hook that does not track its writes.</returns>
+    IObservable<bool>? PendingFlush(object live) => null;
+
+    /// <summary>
     /// Publish a <c>MeshChangeKind.Updated</c> change event for <paramref name="committed"/>
     /// to the <c>IMeshChangeFeed</c> — WITHOUT a durable write. The feed drives the
     /// Workspace's <c>_remoteStreamCache</c> eviction (so a fresh <c>GetRemoteStream</c> after
