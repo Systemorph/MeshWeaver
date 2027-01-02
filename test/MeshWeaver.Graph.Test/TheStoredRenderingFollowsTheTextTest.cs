@@ -193,7 +193,7 @@ public class TheStoredRenderingFollowsTheTextTest(ITestOutputHelper output) : Mo
 
         var (node, _) = await Read(path, current, ct);
         JsonSerializer.Serialize(node, Mesh.JsonSerializerOptions).Should().NotContain("former");
-        MarkdownViewLogic.Render(MarkdownBody.Of(node, Mesh.JsonSerializerOptions), null, null).CodeSubmissions
+        MarkdownViewLogic.Render(MarkdownBody.Of(node, Mesh.JsonSerializerOptions) ?? "", null, null).CodeSubmissions
             .Should().ContainSingle(c => c.Code.Contains("current"), "the cells are taken from the text");
     }
 
