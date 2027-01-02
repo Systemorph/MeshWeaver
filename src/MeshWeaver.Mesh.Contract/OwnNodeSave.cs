@@ -94,14 +94,18 @@ internal sealed class OwnNodeStoreState
     {
         lock (gate)
         {
-            attempts = attempts.Add(new Attempt(
-                written, reference, known is null
-                || StorageIncarnation.Normalize(written.LastModified)
-                    != StorageIncarnation.Normalize(known.Reference.LastModified)));
+            // Neither the stored state nor an earlier version whose answer is still out carries this stamp:
+            // another hub can have loaded either one and made its change on it.
+            var ownStamp = (known is null || !SameStamp(known.Reference, written))
+                && attempts.All(a => a.Written.Version == written.Version || !SameStamp(a.Written, written));
+            attempts = attempts.Add(new Attempt(written, reference, ownStamp));
             if (attempts.Count > MaxAttempts)
                 attempts = attempts.RemoveAt(0);
         }
     }
+
+    private static bool SameStamp(MeshNode a, MeshNode b)
+        => StorageIncarnation.Normalize(a.LastModified) == StorageIncarnation.Normalize(b.LastModified);
 
     /// <summary>The own state contained in <paramref name="row"/> when this hub wrote that row.</summary>
     internal MeshNode? OwnStateIn(MeshNode row, JsonSerializerOptions options, out bool diverged)

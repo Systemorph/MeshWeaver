@@ -107,6 +107,27 @@ public class OwnNodeSaveTest
         row.Category.Should().Be("new");
     }
 
+    /// <summary>The shared stamp comes from a save of this hub that was stored but never answered: another hub
+    /// loaded that row and made a change on it, as this hub did. The row is still not this hub's own.</summary>
+    [Fact]
+    public async Task ChangesThatKeepTheStampOfAnUnansweredSave_AreToldApartByContent()
+    {
+        var (hub, _) = await TwoHubsOf(Node(1));
+        var unanswered = Node(2, name: "first");
+        calls.LoseAnswerOf = 1;
+        await Assert.ThrowsAsync<TimeoutException>(() => Save(hub, unanswered));
+        var other = new OwnNodeStoreState();
+        other.TookOver(unanswered);
+        await Save(other, unanswered with { Version = 3, Category = "other" });
+
+        await Save(hub, unanswered with { Version = 3, Description = "mine" });
+
+        var row = await Row();
+        row!.Name.Should().Be("first");
+        row.Category.Should().Be("other");
+        row.Description.Should().Be("mine");
+    }
+
     /// <summary>The same member: the stored value stays, and the record names the member.</summary>
     [Fact]
     public async Task TheSameMember_LeavesAConflictRecord()
