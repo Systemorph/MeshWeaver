@@ -56,6 +56,7 @@ public record MeshNodeTypeSource : TypeSourceWithType<MeshNode, MeshNodeTypeSour
     private readonly ILogger? _logger;
     private readonly IObservable<MeshNode?>? _ownNodeStream;
     private readonly MeshDataSourceExtensions.OwnNodeCache? _ownNodeCache;
+    private readonly OwnNodeStoreState? _storeState;
     private InstanceCollection _lastSaved = new();
     private bool _gateOpenAnnounced;
 
@@ -192,6 +193,7 @@ public record MeshNodeTypeSource : TypeSourceWithType<MeshNode, MeshNodeTypeSour
             workspace.Hub.RegisterForDisposal(enrichmentCaptureSub);
         }
         _logger = workspace.Hub.ServiceProvider.GetService<ILogger<MeshNodeTypeSource>>();
+        _storeState = workspace.Hub.ServiceProvider.GetService<OwnNodeStoreState>();
         _ownNodeCache = workspace.Hub.ServiceProvider
             .GetService<MeshDataSourceExtensions.OwnNodeCache>();
         _recentlyDeletedRegistry = workspace.Hub.ServiceProvider
@@ -731,7 +733,11 @@ public record MeshNodeTypeSource : TypeSourceWithType<MeshNode, MeshNodeTypeSour
             var node = entry.Node;
             var writeObs = entry.IsInsert
                 ? _persistenceCore.WriteAndPublishCreated(node, options, _changeFeed)
-                : _persistenceCore.Write(node, options);
+                : string.Equals(node.Path, _hubPath, StringComparison.OrdinalIgnoreCase)
+                    ? _persistenceCore.SaveOwnNode(_workspace.Hub, _storeState, node, options, _logger)
+                        // A merged row is taken over by the save itself; the rebase below is for a refusal.
+                        .Select(saved => saved is { Merged: true } ? node : saved?.Row)
+                    : _persistenceCore.Write(node, options);
             return writeObs
                 .Select(saved =>
                 {
@@ -760,6 +766,9 @@ public record MeshNodeTypeSource : TypeSourceWithType<MeshNode, MeshNodeTypeSour
                         }
                         return System.Reactive.Unit.Default;
                     }
+                    if (entry.IsInsert && saved is { Version: > 0 }
+                        && string.Equals(saved.Path, _hubPath, StringComparison.OrdinalIgnoreCase))
+                        _storeState?.Stored(saved, saved.Version, diverged: false);
                     _logger?.LogDebug("MeshNodeTypeSource: Saved {Path} (version={Version})",
                         saved?.Path, saved?.Version);
                     return System.Reactive.Unit.Default;
@@ -1106,6 +1115,11 @@ public record MeshNodeTypeSource : TypeSourceWithType<MeshNode, MeshNodeTypeSour
             return false;
         }
 
+        // A newer stored row must not replace a change of this hub that no row contains yet (#9133): the
+        // save of that change merges the two, and the hub takes the merged row over.
+        if (!isDurableSeed && _storeState?.Defers(node, floor) == true)
+            return false;
+
         RaiseOwnVersionFloor(node.Version);
         return true;
     }
@@ -1124,6 +1138,8 @@ public record MeshNodeTypeSource : TypeSourceWithType<MeshNode, MeshNodeTypeSour
         // persisted content-narrowing losses). Set BEFORE the collection is returned
         // so the stamp is in place when the workspace emits it to the sampler.
         _ownNodeCache?.PersistedSnapshot = ownNode;
+        // The same fact for the saves: they are conditional on this row (OwnNodeSave, #9133).
+        _storeState?.TookOver(ownNode);
 
         // 🚨 LEAVE BOTH CLOCKS ALONE on load — never touch Hub.Version, never re-stamp the node.
         // Hub.Version is already strictly monotonic on its own (++ per message in

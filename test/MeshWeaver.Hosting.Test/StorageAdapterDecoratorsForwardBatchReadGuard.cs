@@ -154,6 +154,21 @@ public class StorageAdapterDecoratorsForwardBatchReadGuard
             .Any(m => m.Name == method || m.Name.EndsWith("." + method, StringComparison.Ordinal));
 
     /// <summary>
+    /// The same hazard on the conditional write every node hub saves with (#9133). The default reads, compares
+    /// and writes in separate steps, so a change stored in between is overwritten.
+    /// </summary>
+    [Fact]
+    public void EveryDecoratorThatWrites_ForwardsTheConditionalWrite()
+    {
+        var writing = Decorators();
+        writing.Count.Should().BeGreaterThanOrEqualTo(5,
+            $"fewer means the predicate stopped matching. Saw: {string.Join(", ", writing.Select(t => t.Name))}");
+        writing.Where(t => !DeclaresMethod(t, nameof(IStorageAdapter.WriteIfVersion))).Select(t => t.FullName)
+            .Should().BeEmpty("a decorator that inherits the default makes every conditional write below it non-atomic");
+        DeclaresMethod(typeof(ForgetfulDouble), nameof(IStorageAdapter.WriteIfVersion)).Should().BeFalse("CONTROL: an omission is seen");
+    }
+
+    /// <summary>
     /// 🚨 The same hazard on the compare-and-delete (#6856). A decorator that forwards the strict
     /// <see cref="IStorageAdapter.DeleteIfExists"/> but inherits
     /// <see cref="IStorageAdapter.DeleteIfVersionAtMost"/> downgrades every version-guarded delete

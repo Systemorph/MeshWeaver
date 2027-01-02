@@ -5,6 +5,7 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace MeshWeaver.Hosting.Persistence;
 
@@ -20,7 +21,12 @@ namespace MeshWeaver.Hosting.Persistence;
 /// </summary>
 internal sealed class StoragePostCommitFlush(IMessageHub hub) : IPostCommitFlush
 {
-    public IObservable<bool> Flush(object committed)
+    public IObservable<bool> Flush(object committed) => Guarded(committed, null);
+
+    /// <inheritdoc />
+    public IObservable<bool> FlushFor(object committed, IServiceProvider owner) => Guarded(committed, owner);
+
+    private IObservable<bool> Guarded(object committed, IServiceProvider? owner)
     {
         if (committed is not MeshNode node)
             return Observable.Return(true);
@@ -31,7 +37,10 @@ internal sealed class StoragePostCommitFlush(IMessageHub hub) : IPostCommitFlush
         // observable's fault, which the watcher NACKs and names.
         try
         {
-            return Build(node);
+            // A caller, or a hook wrapped around this one, that names no owner must not cost the owner its
+            // knowledge of the stored row: the hub would take its own row for another hub's (#9133). One hub
+            // of this process holds the node, under the node's path. Where none does, nobody knows the row.
+            return Build(node, owner ?? hub.GetHostedHub(new Address(node.Path), HostedHubCreation.Never)?.ServiceProvider);
         }
         catch (ObjectDisposedException ex)
         {
@@ -39,7 +48,7 @@ internal sealed class StoragePostCommitFlush(IMessageHub hub) : IPostCommitFlush
         }
     }
 
-    private IObservable<bool> Build(MeshNode node)
+    private IObservable<bool> Build(MeshNode node, IServiceProvider? owner)
     {
         var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
         if (storage is null)
@@ -98,21 +107,39 @@ internal sealed class StoragePostCommitFlush(IMessageHub hub) : IPostCommitFlush
         // the same write against the same tombstone. A genuine re-create supersedes the tombstone
         // (SubtreeDeletionGuardStorageAdapter → RecentlyDeletedRegistry.Supersede), so updates of a
         // node created again after its delete flush normally.
+        // 🚨 The OWNER's knowledge of the stored row, never this hook's hub: the hook is one per mesh, and
+        // on the mesh hub nothing is known about the node, which would make the write unconditional (#9133).
+        var writer = owner?.GetRequiredService<IMessageHub>() ?? hub;
+        var storeState = owner?.GetService<OwnNodeStoreState>();
+        var logger = hub.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger<StoragePostCommitFlush>();
         var tombstones = hub.ServiceProvider.GetService<RecentlyDeletedRegistry>();
 
         return Observable.Defer(() => tombstones?.IsRecentlyDeleted(node.Path) == true
-                ? Observable.Throw<MeshNode?>(new NodeDeletedUpdateRefusedException(node.Path))
-                : storage.WriteAndPublishUpdated(node, hub.JsonSerializerOptions, changeFeed))
+                ? Observable.Throw<OwnNodeSave.Saved?>(new NodeDeletedUpdateRefusedException(node.Path))
+                : storage.SaveOwnNode(writer, storeState, node, writer.JsonSerializerOptions, logger))
+            .Do(saved =>
+            {
+                if (saved is not null)
+                    changeFeed?.Publish(MeshChangeEvent.Updated(saved.Row));
+            })
             .Do(
                 saved =>
                 {
-                    if (saved is not null)
+                    if (saved is { Merged: true })
+                    {
+                        // The row holds this state AND another hub's change, at a higher version. Only this
+                        // state's version is marked: this hub's next own change may carry the row's version
+                        // and still has to be saved (#9133).
+                        resolved = true;
+                        flushed?.Record(node.Path, node.Version);
+                    }
+                    else if (saved is not null)
                     {
                         // Persisted — Record confirms the claim and raises the mark to whatever the
                         // store reports durable (higher than ours when its version-conditional
                         // upsert kept a newer row).
                         resolved = true;
-                        flushed?.Record(node.Path, Math.Max(node.Version, saved.Version));
+                        flushed?.Record(node.Path, Math.Max(node.Version, saved.Row.Version));
                     }
                     else
                     {

@@ -4320,9 +4320,14 @@ public static class MeshExtensions
     /// on a content-less root is precisely what used to hang, and the change-feed publish is what
     /// invalidates the resolution caches that still hold the ghost as unroutable. Errors are NOT
     /// swallowed — they propagate and fail the create that triggered the heal, with the real cause.</para>
+    ///
+    /// <para>The write is conditional on the row that was read (#9133): an edit made at the same moment mints
+    /// the same next version, and an ordinary write would replace it. When the row moved it is read again: a
+    /// root that is usable by now is left alone, one that still is not is repaired on top of the edit, and one
+    /// that is gone is not written.</para>
     /// </summary>
     private static IObservable<System.Reactive.Unit> RepairGhostRoot(
-        IMessageHub hub, string partition, MeshNode ghost, AccessService? accessService, ILogger logger)
+        IMessageHub hub, string partition, MeshNode ghost, AccessService? accessService, ILogger logger, int attempt = 1)
     {
         var persistence = hub.ServiceProvider.GetService<IStorageAdapter>();
         if (persistence is null)
@@ -4339,14 +4344,44 @@ public static class MeshExtensions
             LastModifiedBy = WellKnownUsers.System,
         };
 
+        void Repaired() => logger.LogWarning(
+            "[PartitionBootstrap] repaired GHOST root of partition '{Partition}' in place (v{From} → v{To}): the row "
+            + "existed but carried no type and no content — the residue of a half-completed create (#638)",
+            partition, ghost.Version, repaired.Version);
+
+        // To the store, version 0 as a condition means "no row", which is not what was read.
+        if (ghost.Version == 0)
+            return AsSystem(accessService,
+                    () => persistence.WriteAndPublishUpdated(repaired, hub.JsonSerializerOptions, changeFeed).Take(1))
+                .Select(_ => System.Reactive.Unit.Default)
+                .Do(_ => Repaired());
+
         return AsSystem(accessService,
-                () => persistence.WriteAndPublishUpdated(repaired, hub.JsonSerializerOptions, changeFeed).Take(1))
-            .Select(_ => System.Reactive.Unit.Default)
-            .Do(_ => logger.LogWarning(
-                "[PartitionBootstrap] repaired GHOST root of partition '{Partition}' in place (v{From} → v{To}): the row "
-                + "existed but carried no type and no content — the residue of a half-completed create (#638)",
-                partition, ghost.Version, repaired.Version));
+                () => persistence.WriteIfVersion(repaired, ghost.Version, hub.JsonSerializerOptions).Take(1))
+            .SelectMany(applied =>
+            {
+                if (applied is not false)
+                {
+                    if (applied is true)
+                        changeFeed?.Publish(MeshChangeEvent.Updated(repaired));
+                    Repaired();
+                    return Observable.Return(System.Reactive.Unit.Default);
+                }
+                return AsSystem(accessService, () => persistence.Read(partition, hub.JsonSerializerOptions).Take(1).DefaultIfEmpty())
+                    .SelectMany(row =>
+                        row is null
+                            ? Observable.Throw<System.Reactive.Unit>(new InvalidOperationException(
+                                $"The root of partition '{partition}' was removed while it was being repaired; it is not written again."))
+                        : IsUsableRoot(row) ? Observable.Return(System.Reactive.Unit.Default)
+                        : attempt >= MaxRootRepairs
+                            ? Observable.Throw<System.Reactive.Unit>(new InvalidOperationException(
+                                $"The root of partition '{partition}' could not be repaired: it changed during each of {MaxRootRepairs} attempts."))
+                        : RepairGhostRoot(hub, partition, row, accessService, logger, attempt + 1));
+            });
     }
+
+    /// <summary>How often a root repair starts over because the row changed meanwhile.</summary>
+    private const int MaxRootRepairs = 5;
 
     /// <summary>
     /// Restores the grant of a partition root's ORIGINAL creator when the partition carries NO

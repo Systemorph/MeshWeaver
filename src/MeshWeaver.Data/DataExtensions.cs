@@ -2790,7 +2790,7 @@ public static class DataExtensions
                             .Take(1)
                             .Timeout(TimeSpan.FromSeconds(5))
                             .Finally(postDetach.Dispose),
-                        committed => hub.ServiceProvider.GetService<IPostCommitFlush>()?.Flush(committed.Value!),
+                        committed => hub.ServiceProvider.GetService<IPostCommitFlush>()?.FlushFor(committed.Value!, hub.ServiceProvider),
                         TimeSpan.FromSeconds(10),
                         AckOnce,
                         hub.RegisterForDisposalDetachable,
@@ -3005,7 +3005,7 @@ public static class DataExtensions
                 IObservable<bool>? durable;
                 try
                 {
-                    durable = hub.ServiceProvider.GetService<IPostCommitFlush>()?.Flush(committed.Value!);
+                    durable = hub.ServiceProvider.GetService<IPostCommitFlush>()?.FlushFor(committed.Value!, hub.ServiceProvider);
                 }
                 catch
                 {
