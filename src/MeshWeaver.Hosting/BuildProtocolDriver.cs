@@ -588,7 +588,8 @@ public static class BuildProtocolDriver
         IMessageHub mesh, string activityPath, ActivityStatus status)
     {
         var releaseMirror = ActivityLogAppender.PrepareMirrorRelease(mesh, activityPath);
-        return mesh.GetWorkspace().GetMeshNodeStream(activityPath).Update(node =>
+        // UpdateAtomic: decided again on newer state, so the end is still recorded when another write overtook it (#9206).
+        return mesh.GetWorkspace().GetMeshNodeStream(activityPath).UpdateAtomic(node =>
             {
                 var log = node?.ContentAs<ActivityLog>(mesh.JsonSerializerOptions);
                 if (node is null || log is null || log.Status.IsTerminal()) return node!;

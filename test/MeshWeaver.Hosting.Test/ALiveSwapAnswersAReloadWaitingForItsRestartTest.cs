@@ -191,4 +191,17 @@ public class ALiveSwapAnswersAReloadWaitingForItsRestartTest(ITestOutputHelper o
         Assert.Null(ModuleReload.Evaluate(With("1.0.0", restart.AddMinutes(2)), _ => true, ["old"]));
         Assert.Null(ModuleReload.Evaluate(With("2.0.0", restart.AddMinutes(2)), _ => true, ["old", "another"]));
     }
+
+    /// <summary>#9206: a process's earlier report, added again after its later one, leaves the later one in place.</summary>
+    [Fact]
+    public void AnEarlierReportAddedLast_LeavesTheLaterOne()
+    {
+        var at = DateTimeOffset.UtcNow;
+        var earlier = new ModuleReloadReplica { Process = "p", ReportedAt = at, SwapFailure = "failed" };
+        var later = new ModuleReloadReplica { Process = "p", ReportedAt = at.AddSeconds(1) };
+
+        var request = ModuleReloadAgent.WithReport(ModuleReloadAgent.WithReport(new ModuleReloadRequest(), later), earlier);
+        request.Replicas["p"].Should().Be(later);
+        ModuleReloadAgent.WithReport(request, earlier with { Process = "q" }).Replicas.Should().HaveCount(2);
+    }
 }

@@ -96,7 +96,8 @@ public static class BuildCoordinationExtensions
             // dead: MeshNodeStreamExtensions.UpdateQueued runs EnsureTypedContent(node, …) — which
             // dereferences node.Content — before it invokes any update lambda, so a null node
             // cannot reach here through either the own or the cached write path.
-            .SelectMany(_ => hub.GetWorkspace().GetMeshNodeStream(path).Update<BuildState>((curr, content) =>
+            // Registered once per holder, so it may be decided again on newer state (#9206).
+            .SelectMany(_ => hub.GetWorkspace().GetMeshNodeStream(path).UpdateAtomic<BuildState>((curr, content) =>
             {
                 var state = content ?? new BuildState();
                 if (state.ClaimedBy == holder) return curr;
@@ -281,7 +282,8 @@ public static class BuildCoordinationExtensions
         // every other candidate's registration and every stand-down mark whenever the content
         // is present but unreadable. Here `null` means ABSENT and only absent.
         => hub.GetWorkspace().GetMeshNodeStream(path)
-            .Update<BuildState>((curr, content) =>
+            // Under the holder's own key, so it may be added again on newer state (#9206).
+            .UpdateAtomic<BuildState>((curr, content) =>
                 BuildNodeType.RecordOutcome(curr, content, holder, outcome))
             // …then drop the LOCK. It is conditional on still owning it, so a superseded builder's
             // report cannot release its successor's claim, and it is what actually frees the build

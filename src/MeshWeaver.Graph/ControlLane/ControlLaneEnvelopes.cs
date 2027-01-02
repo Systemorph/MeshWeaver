@@ -56,6 +56,13 @@ public static class ControlLaneStatus
     /// is terminal FOR A DRY RUN only, so the caller passes that fact. Pure.</summary>
     public static bool IsTerminal(string? status, bool dryRun) =>
         status is Refused or Done or Failed || (dryRun && status == Planned);
+
+    /// <summary>The status a record holds once <paramref name="reported"/> is added to it: an end is never
+    /// taken back by an earlier report that is added after it (#9206). Null reports no status. Pure.</summary>
+    internal static string After(string stored, string? reported) =>
+        reported is null || (stored is Refused or Done or Failed && reported is Accepted or Planned or Progress)
+            ? stored
+            : reported;
 }
 
 /// <summary>

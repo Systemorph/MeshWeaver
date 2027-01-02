@@ -81,8 +81,8 @@ public static class ActivityLogAppender
         var stream = workspace.GetMeshNodeStream(activityPath);
         var releaseMirror = PrepareMirrorRelease(hub, activityPath, logger);
 
-        // 🚨 stream.Update(...) is invoked EAGERLY, here, and it must stay that way — do NOT wrap
-        // this in Observable.Defer. UpdateRemote captures the caller's AccessContext AT THE .Update()
+        // 🚨 stream.UpdateAtomic(...) is invoked EAGERLY, here, and it must stay that way — do NOT wrap
+        // this in Observable.Defer. UpdateRemote captures the caller's AccessContext AT THE
         // CALL, not at subscribe (MeshNodeStreamExtensions: `LastModifiedBy = capturedContextAtEntry`),
         // and every activity producer calls Append inside a scope that has deliberately re-established
         // the activity's OWNER (ActivityRunner + AccessContextScope.FromNode). Deferring construction
@@ -95,8 +95,10 @@ public static class ActivityLogAppender
         // to the same cold Append would each re-run the write against the same path, and the release
         // reads only Status — so the shared local is harmless even then.
         MeshNode? settled = null;
+        // UpdateAtomic: an append is run again on newer state and lands whole. A plain Update that a later write
+        // overtook is not repeated, and the lines would be missing (#9206).
         return stream
-            .Update(node =>
+            .UpdateAtomic(node =>
             {
                 // ContentAs, never `is ActivityLog`: a cross-hub update lambda diffs against a LOCAL
                 // mirror whose Content can be a degraded JsonElement — a plain type test would be

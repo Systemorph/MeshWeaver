@@ -104,6 +104,15 @@ public sealed record MeshNodeError(
     string? Diagnostic = null)
 {
     /// <summary>
+    /// The error of a save that was not repeated because a later one has started or was applied
+    /// (MeshWeaver#9206). An editor shows this text to a person as it is.
+    /// </summary>
+    /// <param name="path">The node the save targeted.</param>
+    public static MeshNodeError SaveNotRepeated(string path) => new(MeshNodeErrorCode.Conflict, path,
+        "This change was not repeated, because a newer change was made in the meantime and must not be undone. "
+        + "Check the current version; if your change is missing, make it again.");
+
+    /// <summary>
     /// 🚨 <b>The owner's fault was a TRANSIENT INFRASTRUCTURE fault</b> — the store could not be
     /// reached (a connection refused, reset or timed out; a name that did not resolve), as
     /// classified on the owner by <see cref="MeshWeaver.Messaging.InfrastructureFault.IsTransient"/> /

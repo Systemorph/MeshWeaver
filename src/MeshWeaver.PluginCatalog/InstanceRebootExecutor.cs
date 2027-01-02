@@ -648,7 +648,8 @@ public sealed class InstanceRebootAgent
                 Checks = results.ToImmutableList(),
             })
             .SelectMany(report => access.RunAsSystem(() => meshHub.GetMeshNodeStream(path)
-                .Update<InstanceRebootRequest>(current => current with { Replicas = current.Replicas.SetItem(process, report) })))
+                // Under its own key, so it may be added again on newer state (#9206).
+                .UpdateAtomic<InstanceRebootRequest>(current => current with { Replicas = current.Replicas.SetItem(process, report) })))
             .Take(1)
             .Select(_ => Unit.Default);
     }

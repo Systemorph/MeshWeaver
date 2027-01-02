@@ -157,6 +157,32 @@ The queue slot and the caller's terminal are **independent signals**, and that i
 
 `QueueAdvanceBound` remains the backstop for an owner that never answers at all. Taking it is a real loss of the invariant, so it is no longer silent: `[UpdateQueue] ADVANCE_WITHOUT_HANDOFF` says the successor is about to diff against a mirror that may not carry its predecessor, and the owner's `[MergeGuard]` warning is what you will see if a leaf is then refused.
 
+### 🚨 An earlier save never replaces a later one, and "nothing to change" waits for the save it relies on (#9206)
+
+After `QueueAdvanceBound` the next write starts although the previous one has no answer. The previous one can then still **fail**, or be **repeated** because its owner went away. Both used to break the later write, without an error:
+
+- **The repeat ran the caller's update again**, on state that already held the later write, and put the earlier value back. Now a write that a later one of the same queue has overtaken is repeated exactly as it was first sent, with the version it was based on (`PatchDataRequest.RepeatOfVersion`). The owner applies it only while the node is still at that version. If the node already holds the change, the write is a success. Otherwise it ends with `Conflict` and the text of `MeshNodeError.SaveNotRepeated`, and the caller decides again. The version decides, not the value: a field changed and changed back looks untouched. A write nobody has overtaken is repeated as before.
+- **A write that ADDS something says so with `UpdateAtomic`**: a message appended to a list, a report under its own key, a count raised by one. It is run again on the node as it stands, also when a later write has overtaken it, so the addition and the later write are both kept. It lands whole or not at all. Give an entry its id before the call and add it only when it is missing, so a second run changes nothing. If it also SETS a value, such as a status or the time of the last message, compare first: run again, it must leave a later value in place. An `Update` stays what a setter needs: overtaken, it ends with `Conflict`.
+- **Which version that is.** The one the owner gave to the state the write was computed on. A base read from the mirror carries it. A base handed over by the previous write carries the number *that* write started from, one behind the owner's, so the owner's number is handed over with it. Creation counts as 1, and an owner loaded from the store goes on from the stored number.
+- **Writes that lost their owner together are repeated in their order**: a repeat first waits, bounded, for the outcome of the earlier writes. If one of them failed, its state may be gone and its number given out again, so an overtaken repeat then succeeds only if the node already holds the change.
+- **A write that found its change already in place was answered at once**, while the save that had put it there was still on its way to the store. Now that answer waits for the earlier writes of the queue and for the node's running storage write. If those fail, the write decides again on the owner's state, without the one that failed; when there is still nothing to change, the owner confirms it and the write is a success. At the owner, a patch that changes nothing waits for the running storage write too. The waiting ends 31 s after the caller asked (at least 5 s, for a write that spent that time in the queue), with an error that says the save is not confirmed. The queue slot is not held meanwhile, so saves that wait for each other end.
+- **A conflict retry keeps its turn** instead of going to the end of the queue, and is not run once a later write has started.
+
+**Update the modules before the platform, or together with it.** A module built before this rule may still add with a plain `Update`. On a platform with this rule, such an addition ends with an error when a later write has overtaken it, instead of being repeated: the caller gets the `Conflict`, and the log a warning. `UpdateAtomic` itself works on older platforms too.
+
+What this does **not** cover:
+
+- A write on the owning hub itself (`GetMeshNodeStream()` without a path) does not use this queue. It runs once, in the owner's turn, and is never repeated, so it keeps its order; but it is answered when it is applied, not when it is stored. An `Overwrite` takes its turn in the queue and counts as a later write, and is never repeated either; it too is answered before it is stored.
+- "The node already holds the change" compares every field. When a counter in the patch has moved on since, a write whose text is in place still ends with the error.
+- A repeat that adds an entry without an id the update looks for adds it a second time when the first one is already there. That happens when the owner's own save stored it while the write itself was still unanswered. With a plain `Update` it also happens when the owner kept the entry and refused only another field of the same write, such as a count.
+- An `UpdateAtomic` whose fields other processes keep changing ends with `Conflict` after two more attempts, and nothing of it is stored; a plain `Update` would have left the fields that did not conflict.
+- Two writers in different processes have no order between them; the repeat of one is still decided on the state it finds.
+- A write that changes nothing in a process that does not own the node knows only the unanswered writes of its own queue, not another process's running storage write.
+- The owner answers a write as applied after 10 s although its storage write still runs (`FLUSH_OUTLIVED_BOUND`). If the store then refuses it, or the process ends first, that writer has already been told "saved". Until something is stored, the node's next save goes to the store again.
+- While two storage writes of one node overlap, only the older one is known as running.
+
+Pinned by `ASaveQueuedBehindASlowSaveTest`.
+
 ### 🚨 "Saved" means the owner COMMITTED — a bound expiring is not a verdict (#2661)
 
 The optimistic emit above was not only the wrong base for the successor. It was also the **caller's success terminal**, and that made the write path fail **open**: `UpdateRemote` waited `UpdateResponseWaitBound` (~2 s) for the owner's `PatchDataResponse`, and on expiry emitted the locally-computed snapshot and **completed the caller as a success**. A bound elapsing says nothing about whether the owner took the patch.
