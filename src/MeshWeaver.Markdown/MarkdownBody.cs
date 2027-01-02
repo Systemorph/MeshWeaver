@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using MeshWeaver.Kernel;
 using MeshWeaver.Mesh;
 using Microsoft.Extensions.Logging;
 
@@ -92,7 +91,7 @@ public static class MarkdownBody
         var isRenewed = rendering is not null
                         && !string.Equals(rendering, StoredRendering(before.Content), StringComparison.Ordinal);
         // A page may store the code list alone; without a rendering it is judged by itself.
-        if (!isRenewed && (rendering is not null || (code is not null && SameCode(code, StoredCode(before.Content)))))
+        if (!isRenewed && (rendering is not null || (code is not null && StoredCode(before.Content) is { } former && code.SequenceEqual(former))))
             after = after with { Content = WithoutRendering(after.Content) };
         return after.PreRenderedHtml is not null
                && string.Equals(after.PreRenderedHtml, before.PreRenderedHtml, StringComparison.Ordinal)
@@ -109,22 +108,22 @@ public static class MarkdownBody
         _ => null,
     };
 
-    private static object? StoredCode(object? content) => content switch
+    // The code of the stored cells, or null without a list. By its text alone: one write can find the page as
+    // JSON and leave it typed, or the reverse (#10533), and a list without ids gets new ones on every read.
+    private static IReadOnlyList<string?>? StoredCode(object? content) => content switch
     {
-        MarkdownContent markdown => markdown.CodeSubmissions,
+        MarkdownContent markdown => markdown.CodeSubmissions?.Select(cell => cell.Code).ToArray(),
         JsonElement { ValueKind: JsonValueKind.Object } json => json.EnumerateObject()
-            .Where(member => member.Name.Equals(CodeMember, StringComparison.OrdinalIgnoreCase))
-            .Select(member => JsonNode.Parse(member.Value.GetRawText())).FirstOrDefault(),
-        JsonObject json => json.FirstOrDefault(member => member.Key.Equals(CodeMember, StringComparison.OrdinalIgnoreCase)).Value,
+            .Where(member => IsCodeMember(member.Name) && member.Value.ValueKind == JsonValueKind.Array)
+            .Select(member => member.Value.EnumerateArray().Select(cell => StringMember(cell, "code")).ToArray())
+            .FirstOrDefault(),
+        JsonObject json => json.Where(member => IsCodeMember(member.Key)).Select(member => member.Value).OfType<JsonArray>()
+            .Select(cells => cells.Select(cell => StringMember(cell, "code")).ToArray())
+            .FirstOrDefault(),
         _ => null,
     };
 
-    private static bool SameCode(object code, object? former) => (code, former) switch
-    {
-        (IReadOnlyList<SubmitCodeRequest> a, IReadOnlyList<SubmitCodeRequest> b) => a.SequenceEqual(b),
-        (JsonNode a, JsonNode b) => JsonNode.DeepEquals(a, b),
-        _ => false,
-    };
+    private static bool IsCodeMember(string name) => name.Equals(CodeMember, StringComparison.OrdinalIgnoreCase);
 
     private static object? WithoutRendering(object? content)
     {
@@ -138,7 +137,7 @@ public static class MarkdownBody
                 var copy = json.DeepClone().AsObject();
                 foreach (var member in copy.Select(member => member.Key)
                              .Where(key => key.Equals(RenderingMember, StringComparison.OrdinalIgnoreCase)
-                                           || key.Equals(CodeMember, StringComparison.OrdinalIgnoreCase))
+                                           || IsCodeMember(key))
                              .ToArray())
                     copy.Remove(member);
                 return copy;
