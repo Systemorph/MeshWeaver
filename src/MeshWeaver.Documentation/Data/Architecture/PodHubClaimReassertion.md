@@ -651,6 +651,7 @@ of its own node (`OwnNodeSave`) names the stored version its copy was built on:
 - **The row moved:** it is read and the two changes are merged against their common base. Changes to
   different members both survive. For a member changed on both sides the stored value stays, and
   `{path}/_Activity/write-conflict-{version}` names the member. The hub then takes over the merged row.
+  A field that only a newer build of the content type knows stays in the row.
 - **A read-only provider serves the row** and the writable store has none yet: the save is stored only if that
   is still so. If another hub stored the first row meanwhile, the two are merged as above.
 - **The row is gone, or belongs to a node created later at the path:** nothing is written. A late save never
@@ -659,7 +660,8 @@ of its own node (`OwnNodeSave`) names the stored version its copy was built on:
   The sampled save tries again later, as it does after a store fault.
 
 A newer stored row also never replaces a change in the hub's memory that no row contains yet: taking the row
-over waits for that change's save, which merges the two.
+over waits for that change's save, which merges the two. If that save did not meet the row, the row is read
+again and the hub takes over what the store holds, not what was reported.
 This includes the hub's own merged row: when the other hub was several versions ahead, that row has a higher
 version than a change made while it was being stored, and does not contain it. If the store refuses the
 waiting save, memory keeps the change, because it is the only copy; the next save that succeeds merges it and
@@ -673,7 +675,10 @@ has to forward `WriteIfVersion` (`StorageAdapterDecoratorsForwardBatchReadGuard`
 The repair of a partition root without type and content is conditional in the same way: an edit stored
 meanwhile is kept, and a root removed meanwhile is not written again.
 
-Three things this does not cover. A hub confirms a write after its bound even when the store has not answered,
+Four things this does not cover. A hub can store two states at one version: the first change of a node
+installed at version 0, and a cached copy put back at the stored version when a hub starts again. The second
+replaces the first and the row's version does not move, so another hub that loaded the first can still replace
+the second unnoticed. A hub confirms a write after its bound even when the store has not answered,
 so a process that ends in that moment can still lose a confirmed change. A node whose hub never loaded or
 saved a versioned row is saved once without the condition. And writers that do not go through the node's hub,
 such as the package installer's bulk writes, use the store directly under the version guard alone; the hub's

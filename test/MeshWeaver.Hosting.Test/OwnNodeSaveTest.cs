@@ -128,6 +128,55 @@ public class OwnNodeSaveTest
         row.Description.Should().Be("mine");
     }
 
+    /// <summary>A node stored at version 0 is saved as version 1, and its first change is version 1 too: one hub
+    /// with two states at one version. The change is stored as it is, without a merge or a new version.</summary>
+    /// <param name="keepsTheStamp">The change was sent as data and keeps the time and author.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASecondStateOfThisHubAtOneVersion_ReplacesTheFirst(bool keepsTheStamp)
+    {
+        var hub = new OwnNodeStoreState();
+        var installed = Node(1, name: "as installed");
+        await Save(hub, installed);
+        MeshNode? takenOver = null;
+
+        await Save(hub, keepsTheStamp ? installed with { Name = "changed" } : Node(1, name: "changed"), row => takenOver = row);
+
+        var row = await Row();
+        row!.Name.Should().Be("changed");
+        row.Version.Should().Be(1);
+        takenOver.Should().BeNull("no other hub wrote");
+        hub.For(Path)!.Reference.Name.Should().Be("changed", "the next merge starts from what is stored");
+    }
+
+    /// <summary>Another hub's row is reported while this hub's save is being answered, and waits for it. If the
+    /// store holds that row, the hub takes it over. If the store does not hold it (it was announced by another
+    /// provider, or the store was set back), the hub keeps the change just stored.</summary>
+    /// <param name="stored">The store holds the reported row.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AWaitingRow_IsTakenOverAsTheStoreHoldsIt(bool stored)
+    {
+        var (hub, _) = await TwoHubsOf(Node(1));
+        var other = Node(20, name: stored ? "mine" : "base", category: "other");
+        calls.After = _ =>
+        {
+            hub.Defers(other, heldVersion: 2).Should().BeTrue("version 2 is not confirmed yet");
+            return stored ? calls.Inner.Write(other, Options) : Observable.Return<MeshNode?>(null);
+        };
+        MeshNode? takenOver = null;
+
+        await Save(hub, Node(2, name: "mine"), row => takenOver = row);
+
+        (await Row())!.Name.Should().Be("mine");
+        if (stored)
+            takenOver!.Category.Should().Be("other");
+        else
+            takenOver.Should().BeNull("no stored row is newer than the change just stored");
+    }
+
     /// <summary>The same member: the stored value stays, and the record names the member.</summary>
     [Fact]
     public async Task TheSameMember_LeavesAConflictRecord()
@@ -319,6 +368,8 @@ public class OwnNodeSaveTest
         internal ImmutableList<string> Made { get; private set; } = [];
         /// <summary>Runs before a write reaches the store.</summary>
         internal Func<string, IObservable<MeshNode?>>? Before { get; set; }
+        /// <summary>Runs when a write is stored and not answered yet.</summary>
+        internal Func<string, IObservable<MeshNode?>>? After { get; set; }
         /// <summary>A row a read-only provider serves while the store has none.</summary>
         internal MeshNode? Shipped { get; set; }
         /// <summary>The conditional write, counted from 1, that is stored but never answered.</summary>
@@ -348,6 +399,7 @@ public class OwnNodeSaveTest
             return (Before?.Invoke(method.Name) ?? Observable.Return<MeshNode?>(null))
                 .Take(1)
                 .SelectMany(_ => (IObservable<T>)method.Invoke(Inner, args)!)
+                .SelectMany(answer => (After?.Invoke(method.Name) ?? Observable.Return<MeshNode?>(null)).Take(1).Select(_ => answer))
                 .SelectMany(answer => lost ? Observable.Throw<T>(new TimeoutException("the answer was lost")) : Observable.Return(answer));
         });
     }
