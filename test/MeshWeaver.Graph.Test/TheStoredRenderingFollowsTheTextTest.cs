@@ -8,6 +8,7 @@ using MeshWeaver.AI;   // MeshOperations — its namespace is a frozen binary co
 using MeshWeaver.Data;
 using MeshWeaver.Fixture;
 using MeshWeaver.Hosting.Monolith.TestBase;
+using MeshWeaver.Kernel;
 using MeshWeaver.Markdown;
 using MeshWeaver.Mesh;
 using MeshWeaver.Messaging;
@@ -146,6 +147,54 @@ public class TheStoredRenderingFollowsTheTextTest(ITestOutputHelper output) : Mo
             node.ContentAs<MarkdownContent>(Mesh.JsonSerializerOptions)!.Abstract.Should().Be("kept",
                 "only the rendering is derived from the text");
         MarkdownBody.Render(node).Should().Contain(NewText, "a page is rendered from its text");
+    }
+
+    /// <summary>A page may store its code list without a rendering; the list of the former text goes with that text,
+    /// and stays when another member is written.</summary>
+    [Theory(Timeout = 180_000)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task AStoredCodeList_GoesWithItsText(bool typed, bool writerClearsTheRendering)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = "cells" + Guid.NewGuid().ToString("N")[..8];
+        var path = $"{TestPartition}/{id}";
+        const string cells = "```csharp --render area\nvar former = 1;\n```";
+        var code = new SubmitCodeRequest("var former = 1;") { Id = "area" };
+        await NodeFactory.CreateNode(new MeshNode(id, TestPartition)
+            {
+                Name = "Page", NodeType = "Markdown", State = MeshNodeState.Active,
+                Content = typed
+                    ? new MarkdownContent
+                    {
+                        Content = cells, CodeSubmissions = [code],
+                        PrerenderedHtml = writerClearsTheRendering ? "<p>former</p>" : null,
+                    }
+                    : JsonSerializer.SerializeToElement(new
+                    {
+                        content = cells, codeSubmissions = new[] { new { code = code.Code, id = code.Id } },
+                    }),
+            })
+            .Take(1).Should().Within(Budget).Emit("the page must exist first", cancellationToken: ct);
+
+        (await Ops.Patch(path, """{"content":{"abstract":"kept"}}""").FirstAsync().Timeout(Budget).Await(ct))
+            .Should().StartWith("Patched:");
+        JsonSerializer.Serialize((await Read(path, cells, ct)).Node, Mesh.JsonSerializerOptions)
+            .Should().Contain("codeSubmissions", "the text is the same");
+
+        var current = cells.Replace("former", "current");
+        if (writerClearsTheRendering)
+            await Mesh.GetMeshNodeStream(path)
+                .Update<MarkdownContent>(c => c with { Content = current, PrerenderedHtml = null })
+                .FirstAsync().Timeout(Budget).Await(ct);
+        else
+            await Write(Route.PatchTool, path, current, ct);
+
+        var (node, _) = await Read(path, current, ct);
+        JsonSerializer.Serialize(node, Mesh.JsonSerializerOptions).Should().NotContain("former");
+        MarkdownViewLogic.Render(MarkdownBody.Of(node, Mesh.JsonSerializerOptions), null, null).CodeSubmissions
+            .Should().ContainSingle(c => c.Code.Contains("current"), "the cells are taken from the text");
     }
 
     [Fact(Timeout = 180_000)]

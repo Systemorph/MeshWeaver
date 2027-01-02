@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using MeshWeaver.Kernel;
 using MeshWeaver.Mesh;
 using Microsoft.Extensions.Logging;
 
@@ -65,13 +66,14 @@ public static class MarkdownBody
     }
 
     private const string RenderingMember = "prerenderedHtml";
+    private const string CodeMember = "codeSubmissions";
 
     /// <summary>
     /// <paramref name="after"/> without a stored rendering that belongs to the text
     /// <paramref name="before"/> had (Systemorph/MeshWeaver#10529). When a write changes the text and
     /// leaves a rendering as it was, that rendering — in the content, and its mirror
     /// <see cref="MeshNode.PreRenderedHtml"/> — is dropped, together with the code list taken from the
-    /// same parse. A rendering the write itself brought is kept.
+    /// same parse; a code list stored without a rendering is dropped likewise. What the write itself brought is kept.
     ///
     /// <para>Dropped, not made anew: every page is rendered from its text (<see cref="Render"/>), so a
     /// new one would cost a parse per keystroke of an autosave and be read by nobody. And dropping is
@@ -83,17 +85,18 @@ public static class MarkdownBody
     public static MeshNode WithoutOutdatedRendering(MeshNode before, MeshNode after)
     {
         var rendering = StoredRendering(after.Content);
-        if (rendering is null && after.PreRenderedHtml is null
+        var code = StoredCode(after.Content);
+        if ((rendering is null && code is null && after.PreRenderedHtml is null)
             || string.Equals(Source(before).Markdown, Source(after).Markdown, StringComparison.Ordinal))
             return after;
-        if (rendering is not null && string.Equals(rendering, StoredRendering(before.Content), StringComparison.Ordinal))
-        {
+        var isRenewed = rendering is not null
+                        && !string.Equals(rendering, StoredRendering(before.Content), StringComparison.Ordinal);
+        // A page may store the code list alone; without a rendering it is judged by itself.
+        if (!isRenewed && (rendering is not null || (code is not null && SameCode(code, StoredCode(before.Content)))))
             after = after with { Content = WithoutRendering(after.Content) };
-            rendering = null;
-        }
         return after.PreRenderedHtml is not null
                && string.Equals(after.PreRenderedHtml, before.PreRenderedHtml, StringComparison.Ordinal)
-            ? after with { PreRenderedHtml = rendering }
+            ? after with { PreRenderedHtml = isRenewed ? rendering : null }
             : after;
     }
 
@@ -104,6 +107,23 @@ public static class MarkdownBody
         MarkdownContent markdown => markdown.PrerenderedHtml,
         JsonElement or JsonObject => StringMember(content, RenderingMember),
         _ => null,
+    };
+
+    private static object? StoredCode(object? content) => content switch
+    {
+        MarkdownContent markdown => markdown.CodeSubmissions,
+        JsonElement { ValueKind: JsonValueKind.Object } json => json.EnumerateObject()
+            .Where(member => member.Name.Equals(CodeMember, StringComparison.OrdinalIgnoreCase))
+            .Select(member => JsonNode.Parse(member.Value.GetRawText())).FirstOrDefault(),
+        JsonObject json => json.FirstOrDefault(member => member.Key.Equals(CodeMember, StringComparison.OrdinalIgnoreCase)).Value,
+        _ => null,
+    };
+
+    private static bool SameCode(object code, object? former) => (code, former) switch
+    {
+        (IReadOnlyList<SubmitCodeRequest> a, IReadOnlyList<SubmitCodeRequest> b) => a.SequenceEqual(b),
+        (JsonNode a, JsonNode b) => JsonNode.DeepEquals(a, b),
+        _ => false,
     };
 
     private static object? WithoutRendering(object? content)
@@ -118,7 +138,7 @@ public static class MarkdownBody
                 var copy = json.DeepClone().AsObject();
                 foreach (var member in copy.Select(member => member.Key)
                              .Where(key => key.Equals(RenderingMember, StringComparison.OrdinalIgnoreCase)
-                                           || key.Equals("codeSubmissions", StringComparison.OrdinalIgnoreCase))
+                                           || key.Equals(CodeMember, StringComparison.OrdinalIgnoreCase))
                              .ToArray())
                     copy.Remove(member);
                 return copy;
