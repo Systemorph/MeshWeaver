@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using MeshWeaver.AI;   // MeshOperations — its namespace is a frozen binary contract (#2370)
@@ -12,6 +14,7 @@ using MeshWeaver.Kernel;
 using MeshWeaver.Markdown;
 using MeshWeaver.Mesh;
 using MeshWeaver.Messaging;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace MeshWeaver.Graph.Test;
@@ -34,7 +37,26 @@ public class TheStoredRenderingFollowsTheTextTest(ITestOutputHelper output) : Mo
     private const string OldHtml = "<p>The former words</p>";
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(60);
 
+    private readonly CommitShapes shapes = new();
+
     private MeshOperations Ops => new(Mesh);
+
+    /// <inheritdoc />
+    protected override MeshBuilder ConfigureMesh(MeshBuilder builder) => base.ConfigureMesh(builder)
+        .ConfigureServices(services => services.AddSingleton<IEntityCommitCompletion>(shapes));
+
+    /// <summary>Records in which shapes a page whose text changes reaches a commit.</summary>
+    private sealed class CommitShapes : IEntityCommitCompletion
+    {
+        public ConcurrentQueue<(string Path, Type? Before, Type? After)> Seen { get; } = new();
+
+        public object Complete(string collection, object before, object after)
+        {
+            if (before is MeshNode previous && after is MeshNode next)
+                Seen.Enqueue((next.Path, previous.Content?.GetType(), next.Content?.GetType()));
+            return after;
+        }
+    }
 
     /// <summary>The ways a text reaches a node that exists, each writing the text and nothing else.</summary>
     public enum Route
@@ -195,6 +217,82 @@ public class TheStoredRenderingFollowsTheTextTest(ITestOutputHelper output) : Mo
         JsonSerializer.Serialize(node, Mesh.JsonSerializerOptions).Should().NotContain("former");
         MarkdownViewLogic.Render(MarkdownBody.Of(node, Mesh.JsonSerializerOptions) ?? "", null, null).CodeSubmissions
             .Should().ContainSingle(c => c.Code.Contains("current"), "the cells are taken from the text");
+    }
+
+    /// <summary>A write that holds the page in another shape than its owner does, as it meets the owner.</summary>
+    public enum ShapeChange
+    {
+        /// <summary>A typed update of a page held as JSON, sent to the owner as a patch.</summary>
+        JsonToTypedByPatch,
+        /// <summary>The same update on the owner itself.</summary>
+        JsonToTypedByOwner,
+        /// <summary>A data change that carries the typed page.</summary>
+        JsonToTypedByDataChange,
+        /// <summary>A write on the owner that edits the page as a JSON object.</summary>
+        TypedToJsonObjectByOwner,
+        /// <summary>A write on the owner that carries the page as parsed JSON.</summary>
+        TypedToJsonElementByOwner,
+    }
+
+    /// <summary>The page's shape may change with the write, and the code list of the former text goes all the same
+    /// (Systemorph/MeshWeaver#10533). The shapes are asserted, so a case cannot quietly stop covering its pair.</summary>
+    [Theory(Timeout = 180_000)]
+    [InlineData(ShapeChange.JsonToTypedByPatch, typeof(JsonElement), typeof(MarkdownContent))]
+    [InlineData(ShapeChange.JsonToTypedByOwner, typeof(JsonElement), typeof(MarkdownContent))]
+    [InlineData(ShapeChange.JsonToTypedByDataChange, typeof(JsonElement), typeof(MarkdownContent))]
+    [InlineData(ShapeChange.TypedToJsonObjectByOwner, typeof(MarkdownContent), typeof(JsonObject))]
+    [InlineData(ShapeChange.TypedToJsonElementByOwner, typeof(MarkdownContent), typeof(JsonElement))]
+    public async Task AStoredCodeList_GoesWithItsText_WhenTheShapeChanges(ShapeChange change, Type before, Type after)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var id = "shape" + Guid.NewGuid().ToString("N")[..8];
+        var path = $"{TestPartition}/{id}";
+        var json = JsonSerializer.SerializeToElement(new
+        {
+            content = OldText, codeSubmissions = new[] { new { code = "var former = 1;" } },
+        });
+        await NodeFactory.CreateNode(new MeshNode(id, TestPartition)
+            {
+                Name = "Page", NodeType = "Markdown", State = MeshNodeState.Active,
+                Content = before == typeof(MarkdownContent) ? json.Deserialize<MarkdownContent>(Mesh.JsonSerializerOptions) : json,
+            })
+            .Take(1).Should().Within(Budget).Emit("the page must exist first", cancellationToken: ct);
+        await Read(path, OldText, ct);
+        var hub = Mesh.GetHostedHub(new Address(path), HostedHubCreation.Never);
+        hub.Should().NotBeNull("the read above activated the owner");
+        var owner = hub!.GetWorkspace().GetMeshNodeStream();
+
+        JsonObject Edited(MeshNode node)
+        {
+            var page = JsonSerializer.SerializeToNode(node.Content, Mesh.JsonSerializerOptions)!.AsObject();
+            page["content"] = NewText;
+            return page;
+        }
+        switch (change)
+        {
+            case ShapeChange.JsonToTypedByPatch:
+                await Write(Route.StreamUpdate, path, NewText, ct);
+                break;
+            case ShapeChange.JsonToTypedByDataChange:
+                await Write(Route.DataChange, path, NewText, ct);
+                break;
+            case ShapeChange.JsonToTypedByOwner:
+                await owner.Update<MarkdownContent>(c => c with { Content = NewText }).FirstAsync().Timeout(Budget).Await(ct);
+                break;
+            case ShapeChange.TypedToJsonObjectByOwner:
+                await owner.Update(n => n with { Content = Edited(n) }).FirstAsync().Timeout(Budget).Await(ct);
+                break;
+            case ShapeChange.TypedToJsonElementByOwner:
+                await owner.Update(n => n with { Content = JsonSerializer.SerializeToElement(Edited(n)) })
+                    .FirstAsync().Timeout(Budget).Await(ct);
+                break;
+        }
+
+        var node = await owner.Where(n => MarkdownBody.Of(n, Mesh.JsonSerializerOptions) == NewText)
+            .FirstAsync().Timeout(Budget).Await(ct);
+        // Recorded at the commit: a stream hands the page out typed, whatever shape is stored.
+        shapes.Seen.Should().Contain((path, before, after));
+        JsonSerializer.Serialize(node, Mesh.JsonSerializerOptions).Should().NotContain("former");
     }
 
     [Fact(Timeout = 180_000)]
