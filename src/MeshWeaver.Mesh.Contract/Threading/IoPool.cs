@@ -530,6 +530,40 @@ public sealed class IoPool : IIoPool, IDisposable
     }
 
     /// <summary>
+    /// What this pool is doing now and the leaf that has held it longest, a leaf on a ThreadPool thread
+    /// before any other (MeshWeaver#5388). Reads the ledger that exists anyway; takes no lock.
+    /// </summary>
+    /// <param name="name">The name the pool is registered under.</param>
+    internal IoPoolHolders Holders(string name)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var onPoolThreads = 0;
+        InFlightLeaf? longest = null;
+        foreach (var (_, leaf) in _inFlightLeaves)
+        {
+            var onPool = ThreadOf(leaf) == IoPoolHolderThread.Pool;
+            if (onPool)
+                onPoolThreads++;
+            var longestOnPool = longest is not null && ThreadOf(longest) == IoPoolHolderThread.Pool;
+            if (longest is null || (onPool && !longestOnPool) || (onPool == longestOnPool && leaf.StartedAt < longest.StartedAt))
+                longest = leaf;
+        }
+
+        return new IoPoolHolders(name, CurrentInFlight, CurrentlyWaiting, onPoolThreads, longest is null
+            ? null
+            : new IoPoolHolder(
+                longest.Work is SubscriberDelivery delivery ? delivery.Work : longest.Work,
+                ThreadOf(longest), Stopwatch.GetElapsedTime(longest.StartedAt, now)));
+    }
+
+    // A subscribe runs on a ThreadPool thread until the source's Subscribe returns; a blocking leaf has a
+    // thread of its own. Only a subscribe registers its source instead of a delegate.
+    private static IoPoolHolderThread ThreadOf(InFlightLeaf leaf) =>
+        !leaf.Synchronous ? IoPoolHolderThread.Async
+        : leaf.Work is Delegate or SubscriberDelivery ? IoPoolHolderThread.Own
+        : IoPoolHolderThread.Pool;
+
+    /// <summary>
     /// The ticket <see cref="PendingSynchronousLeaves"/> gives the canceller. Leaf tickets start at
     /// 1 (<see cref="EnterLeaf"/> pre-increments), so 0 is never a leaf's.
     /// </summary>

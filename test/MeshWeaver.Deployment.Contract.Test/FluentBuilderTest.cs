@@ -168,6 +168,34 @@ public class FluentBuilderTest
         Assert.Equal("ZDR", back.Ai.Anthropic!.DataRetention);
     }
 
+    /// <summary>A model name reaches the instance without the spaces typed around it, for every provider.</summary>
+    [Fact]
+    public void AModelNameRendersWithoutTheSpacesAroundIt()
+    {
+        var provider = new ModelProvider { Models = ["  z-ai/glm-5.3 "] };
+        var c = DeploymentPortalConfig.PortalConfig(new DeploymentContent
+        {
+            Ai = new AiProviders
+            {
+                Anthropic = provider, AzureAis = provider, AzureFoundry = provider, OpenRouter = provider, OpenRouterEU = provider,
+            },
+        }, PortalConfigOptions.Helm);
+        foreach (var section in new[] { "Anthropic", "AzureAIS", "AzureFoundry", "OpenRouter", "OpenRouterEU" })
+            Assert.Equal("z-ai/glm-5.3", c[$"{section}__Models__0"]);
+    }
+
+    /// <summary>A model name of spaces only is an empty slot, and the slots after it keep their number.</summary>
+    [Fact]
+    public void AModelNameOfSpacesOnlyRendersAsAnEmptySlot()
+    {
+        var c = DeploymentPortalConfig.PortalConfig(new DeploymentContent
+        {
+            Ai = new AiProviders { OpenRouter = new ModelProvider { Models = ["   ", "z-ai/glm-5.3"] } },
+        }, PortalConfigOptions.Helm);
+        Assert.Equal("", c["OpenRouter__Models__0"]);
+        Assert.Equal("z-ai/glm-5.3", c["OpenRouter__Models__1"]);
+    }
+
     /// <summary>
     /// Systemorph/MeshWeaver.Plugins#4366 — the per-model context-window map
     /// (<c>ai.&lt;provider&gt;.contextWindowTokens</c>) reaches the portal as indexed PAIRS, never with the

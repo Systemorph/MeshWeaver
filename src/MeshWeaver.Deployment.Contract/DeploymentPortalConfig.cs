@@ -1551,7 +1551,7 @@ public static class DeploymentPortalConfig
     {
         if (p is null) return;
         if (p.Endpoint is not null) c[$"{section}__Endpoint"] = p.Endpoint;
-        for (var i = 0; i < p.Models.Count; i++) c[$"{section}__Models__{i}"] = p.Models[i] ?? "";
+        for (var i = 0; i < p.Models.Count; i++) c[$"{section}__Models__{i}"] = p.Models[i]?.Trim() ?? "";
         if (p.Order is int order) c[$"{section}__Order"] = order.ToString();
         if (flagKey is not null && p.Enabled is bool enabled) c[flagKey] = enabled ? "true" : "false";
         if (!string.IsNullOrWhiteSpace(p.DataResidency)) c[$"{section}__DataResidency"] = p.DataResidency.Trim();
