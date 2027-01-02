@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
+using System.Reactive;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using System.Reflection;
 using System.Text.Json;
 using MeshWeaver.Data;
@@ -175,6 +177,66 @@ public class OwnNodeSaveTest
             takenOver!.Category.Should().Be("other");
         else
             takenOver.Should().BeNull("no stored row is newer than the change just stored");
+    }
+
+    /// <summary>A waiting row is read again, and the answer comes only after the hub's next save was merged and
+    /// stored (#10530). The late row is newer than the first save's row and older than the merged one: the hub
+    /// refuses it, whether or not it has taken the merged row over by then.</summary>
+    /// <param name="mergedRowTakenOver">The hub's memory holds the merged row already.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ALateAnswerOfTheRepeatedRead_IsRefused(bool mergedRowTakenOver)
+    {
+        var (hub, late, merged) = await ALateAnswerAfterAMergedSave(mergedRowTakenOver);
+
+        late.Version.Should().BeInRange(3, merged.Version - 1);
+        hub.Defers(late, heldVersion: mergedRowTakenOver ? merged.Version : 6).Should().BeTrue();
+        hub.For(Path)!.RowVersion.Should().Be(merged.Version, "what is known to be stored does not move back");
+    }
+
+    /// <summary>The merged save is confirmed exactly between the check of an older row and its take-over, so the
+    /// hub goes on from the older row. Its next save meets the newer one and keeps everything in it.</summary>
+    [Fact]
+    public async Task AnOlderRowTakenOverAfterItsCheck_LosesNothing()
+    {
+        var (hub, late, merged) = await ALateAnswerAfterAMergedSave(mergedRowTakenOver: false);
+        hub.TookOver(late);
+
+        await Save(hub, late with { Version = merged.Version, Description = "next", LastModified = Created.AddHours(2) });
+
+        var row = await Row();
+        row!.Name.Should().Be("second", "the merged save stored it");
+        row.Category.Should().Be("other");
+        row.Description.Should().Be("next");
+    }
+
+    private async Task<(OwnNodeStoreState Hub, MeshNode Late, MeshNode Merged)> ALateAnswerAfterAMergedSave(
+        bool mergedRowTakenOver)
+    {
+        var (hub, _) = await TwoHubsOf(Node(1));
+        var other = Node(5, name: "first", category: "other");
+        calls.After = _ =>
+        {
+            calls.After = null;
+            hub.Defers(other, heldVersion: 2).Should().BeTrue("version 2 is not confirmed yet");
+            return calls.Inner.Write(other, Options);
+        };
+        using var answer = new Subject<Unit>();
+        calls.HoldNextReadUntil = answer;
+        MeshNode? late = null, merged = null;
+        await Save(hub, Node(2, name: "first"), row => late = row);
+        (calls.HoldNextReadUntil is null).Should().BeTrue("the repeated read was asked");
+        late.Should().BeNull("its answer is still out");
+
+        await Save(hub, Node(6, name: "second"), row => merged = row);
+        merged!.Category.Should().Be("other");
+        if (mergedRowTakenOver)
+            hub.TookOver(merged);
+        answer.OnNext(Unit.Default);
+
+        late.Should().NotBeNull("the answer has come");
+        return (hub, late!, merged);
     }
 
     /// <summary>The same member: the stored value stays, and the record names the member.</summary>
@@ -370,6 +432,8 @@ public class OwnNodeSaveTest
         internal Func<string, IObservable<MeshNode?>>? Before { get; set; }
         /// <summary>Runs when a write is stored and not answered yet.</summary>
         internal Func<string, IObservable<MeshNode?>>? After { get; set; }
+        /// <summary>The next read takes its row at once and answers when this emits.</summary>
+        internal IObservable<Unit>? HoldNextReadUntil { get; set; }
         /// <summary>A row a read-only provider serves while the store has none.</summary>
         internal MeshNode? Shipped { get; set; }
         /// <summary>The conditional write, counted from 1, that is stored but never answered.</summary>
@@ -380,10 +444,18 @@ public class OwnNodeSaveTest
         {
             nameof(IStorageAdapter.WriteIfVersion) => Written<bool?>(method, args),
             nameof(IStorageAdapter.Write) => Written<MeshNode?>(method, args),
+            nameof(IStorageAdapter.Read) when HoldNextReadUntil is not null => HeldRead(method, args),
             nameof(IStorageAdapter.Read) when Shipped is { } shipped =>
                 ((IObservable<MeshNode?>)Forward(method, args)!).Select(row => row ?? shipped),
             _ => Forward(method, args),
         };
+
+        private IObservable<MeshNode?> HeldRead(MethodInfo method, object?[]? args)
+        {
+            var until = HoldNextReadUntil!;
+            HoldNextReadUntil = null;
+            return ((IObservable<MeshNode?>)Forward(method, args)!).SelectMany(row => until.Take(1).Select(_ => row));
+        }
 
         private object? Forward(MethodInfo method, object?[]? args)
         {
