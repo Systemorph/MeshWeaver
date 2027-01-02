@@ -52,7 +52,7 @@ public class PermissionFoldTeardownLockOrderTest(ITestOutputHelper output) : Hub
 
         Exception? received = null;
         var publicLegBlocked = false;
-        Thread? publicLeg = null;
+        var publicLeg = Background(() => cache.Fail(1));
 
         // NOT `using`: on a regression both threads below hold a gate this disposal needs.
         var subscription = PermissionEvaluator.GetEffectivePermissions(hub, "Space/Node", "user-1")
@@ -60,14 +60,15 @@ public class PermissionFoldTeardownLockOrderTest(ITestOutputHelper output) : Hub
             {
                 received = error;
                 // Here the SelectMany gate is held by this thread and its inners are still subscribed.
-                publicLeg = Start(() => cache.Fail(1));
+                publicLeg.Start();
                 publicLegBlocked = IsBlocked(publicLeg);
             });
         cache.Subscribers.Should().Be(2,
             "CONTROL: the fold reads the memberships once for the subject and once for the public leg");
         received.Should().BeNull("CONTROL: nothing has failed yet");
 
-        var outer = Start(() => cache.Fail(0));
+        var outer = Background(() => cache.Fail(0));
+        outer.Start();
         var outerReturned = outer.Join(Bound);
 
         publicLegBlocked.Should().BeTrue(
@@ -75,17 +76,12 @@ public class PermissionFoldTeardownLockOrderTest(ITestOutputHelper output) : Hub
             + "thread holds — otherwise the two never met and this test proves nothing");
         outerReturned.Should().BeTrue(
             "disposing the fold's inners must not need a gate that the public leg's failure is holding");
-        publicLeg!.Join(Bound).Should().BeTrue("the second failure ends once the first one has let go");
+        publicLeg.Join(Bound).Should().BeTrue("the second failure ends once the first one has let go");
         received.Should().BeOfType<InvalidOperationException>();
         subscription.Dispose();
     }
 
-    private static Thread Start(Action body)
-    {
-        var thread = new Thread(() => body()) { IsBackground = true };
-        thread.Start();
-        return thread;
-    }
+    private static Thread Background(Action body) => new(() => body()) { IsBackground = true };
 
     /// <summary>
     /// True once <paramref name="thread"/> has been waiting for 20 samples in a row: a single sample
