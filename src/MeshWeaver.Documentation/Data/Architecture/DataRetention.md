@@ -196,8 +196,16 @@ depend on. A type that keeps a short window keeps its history across a delete, l
 after `InitialDelay`, then `Interval` after the previous pass ended, so passes never overlap on one
 process.
 
-- **Partitions** come from `namespace:Admin/Partition nodeType:Partition`, read as System. A
-  partition whose record says `Versioned: false` gets no history prune.
+- **Partitions** are every `namespace:Admin/Partition nodeType:Partition` record, read as System,
+  UNION every partition root the store knows (`ICrossSchemaQueryProvider.AutocompleteTopLevelAsync`
+  with no prefix and no user: Postgres's one-row-per-partition `public.top_level_index`). Where both
+  name a partition (ignoring case) the record wins, and a partition whose record says
+  `Versioned: false` gets no history prune. A root with no record is versioned. 🚨 The records alone
+  are not the partition list: only a partition created through `PartitionOwnership` has one. On the
+  control instance on 2026-12-18 there were 52 records against 108 store schemas, and the `Hosting`
+  partition, 584 GB of version history in a 612 GB database, had no record and was never swept
+  (Systemorph/MeshWeaver.Plugins#7704). A root listing that fails is logged and the pass sweeps the
+  records alone; a store with no cross-schema provider (in-memory, file system) adds nothing.
 - **A partition name must be a single path token** (`VersionHistoryPrune.IsPartitionToken`: letters,
   digits and `_ - . @`, no leading `-` or `.`, at most 128 characters). Its name goes into queries
   (`path:{partition} …`) and store walks that run as System, where whitespace, query grammar or a

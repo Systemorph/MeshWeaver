@@ -96,7 +96,7 @@ public static class DataRetentionSweep
     /// <param name="logger">Where the lines go.</param>
     public static IObservable<ImmutableList<PartitionRetentionOutcome>> RunPass(
         IMessageHub hub, DataRetentionResolver resolver, DateTimeOffset now, ILogger? logger)
-        => ListPartitions(hub)
+        => ListPartitions(hub, logger)
             .Catch<ImmutableList<RetentionPartition>, Exception>(ex =>
             {
                 new PassLedger(PassName, logger).Record(PassOutcome.Aborted, ex,
@@ -168,12 +168,33 @@ public static class DataRetentionSweep
     }
 
     /// <summary>
-    /// The partitions to sweep, read as System from <c>Admin/Partition</c>. A record whose content
-    /// does not type is still swept (its name is its id) and treated as versioned: the history prune
-    /// of a partition that records none removes nothing.
+    /// The partitions to sweep: every <c>Admin/Partition</c> record (read as System), UNION every partition ROOT the
+    /// store knows (<see cref="ListPartitionRoots"/>), merged by <see cref="MergePartitions"/>. A record whose
+    /// content does not type is still swept (its name is its id) and treated as versioned: the history prune of a
+    /// partition that records none removes nothing.
+    ///
+    /// <para>🚨 <b>Why the roots.</b> Only a partition created through <c>PartitionOwnership</c> has a record; a
+    /// partition provisioned any other way (a system-installed package, a user home, one that predates the record)
+    /// has a schema, history and a root node, and no record. Listing the records alone left such partitions
+    /// OUTSIDE retention for good — measured on the control instance on 2026-12-18: 52 records against 108 store
+    /// schemas, and the <c>Hosting</c> partition, whose history table was 584 GB of a 612 GB database, was never
+    /// visited by a single pass (Systemorph/MeshWeaver.Plugins#7704).</para>
     /// </summary>
     /// <param name="hub">An off-router hub.</param>
-    public static IObservable<ImmutableList<RetentionPartition>> ListPartitions(IMessageHub hub)
+    public static IObservable<ImmutableList<RetentionPartition>> ListPartitions(IMessageHub hub) =>
+        ListPartitions(hub, logger: null);
+
+    /// <summary><see cref="ListPartitions(IMessageHub)"/>, logging a root listing that could not be read.</summary>
+    /// <param name="hub">An off-router hub.</param>
+    /// <param name="logger">Where a failed root read is logged.</param>
+    public static IObservable<ImmutableList<RetentionPartition>> ListPartitions(IMessageHub hub, ILogger? logger)
+        => ListPartitionRecords(hub)
+            .SelectMany(records => ListPartitionRoots(hub, logger)
+                .Select(roots => MergePartitions(records, roots)));
+
+    /// <summary>The <c>Admin/Partition</c> records, read as System. Errors when the list cannot be read.</summary>
+    /// <param name="hub">An off-router hub.</param>
+    public static IObservable<ImmutableList<RetentionPartition>> ListPartitionRecords(IMessageHub hub)
     {
         var mesh = hub.ServiceProvider.GetRequiredService<IMeshService>();
         var access = hub.ServiceProvider.GetService<AccessService>();
@@ -190,13 +211,60 @@ public static class DataRetentionSweep
                     var name = definition?.Namespace is { Length: > 0 } ns ? ns : node.Id;
                     return new RetentionPartition(name.Trim().Trim('/'), definition?.Versioned ?? true);
                 })
-                // Only empty names are dropped here; any other unusable name reaches RunPass, which
-                // skips it with a Warning, so a malformed record is visible rather than silently absent.
-                .Where(p => p.Name.Length > 0)
-                .DistinctBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
-                .OrderBy(p => p.Name, StringComparer.Ordinal)
                 .ToImmutableList());
     }
+
+    /// <summary>The most partition roots read from the store in one pass.</summary>
+    public const int RootListLimit = 10_000;
+
+    /// <summary>
+    /// The partition ROOTS the store knows (<see cref="ICrossSchemaQueryProvider.AutocompleteTopLevelAsync"/> with no
+    /// prefix and no user: the one-row-per-partition top-level index, read as System), each as a versioned partition
+    /// named by its root id (original case). Emits once, then completes; never errors. A store with no cross-schema
+    /// provider (the in-memory and file stores, whose partitions all carry records) answers empty, and a read that
+    /// fails is logged and answers empty, so the failure mode is the record list alone, never a partition removed.
+    /// </summary>
+    /// <param name="hub">An off-router hub.</param>
+    /// <param name="logger">Where a failed read is logged.</param>
+    public static IObservable<ImmutableList<RetentionPartition>> ListPartitionRoots(IMessageHub hub, ILogger? logger)
+    {
+        var crossSchema = hub.ServiceProvider.GetService<ICrossSchemaQueryProvider>();
+        if (crossSchema is null)
+            return Observable.Return(ImmutableList<RetentionPartition>.Empty);
+        var pool = hub.ServiceProvider.GetService<IoPoolRegistry>()?.Get(IoPoolNames.Query) ?? IoPool.Unbounded;
+        return pool.Invoke(ct => crossSchema.AutocompleteTopLevelAsync("", null, RootListLimit, ct))
+            .Take(1)
+            .Timeout(QueryBound)
+            .Select(roots => roots
+                .Select(r => (r.Id is { Length: > 0 } id ? id : r.Path).Trim().Trim('/'))
+                .Where(name => name.Length > 0 && !name.Contains('/'))
+                .Select(name => new RetentionPartition(name, true))
+                .ToImmutableList())
+            .DefaultIfEmpty(ImmutableList<RetentionPartition>.Empty)
+            .Catch<ImmutableList<RetentionPartition>, Exception>(ex =>
+            {
+                logger?.LogWarning(ex,
+                    "Data retention: the store's partition roots could not be read, so this pass sweeps only the "
+                    + "Admin/Partition records; a partition without a record keeps its data until the next pass");
+                return Observable.Return(ImmutableList<RetentionPartition>.Empty);
+            });
+    }
+
+    /// <summary>
+    /// The records and the store's roots as one list: distinct by name (ignoring case, as the schema does), the
+    /// RECORD winning where both name a partition (it carries <see cref="PartitionDefinition.Versioned"/> and the
+    /// declared spelling), ordered by name. Only empty names are dropped; any other unusable name reaches
+    /// <c>RunPass</c>, which skips it with a Warning, so a malformed record is visible rather than silently absent.
+    /// </summary>
+    /// <param name="records">The <c>Admin/Partition</c> records.</param>
+    /// <param name="roots">The store's partition roots.</param>
+    public static ImmutableList<RetentionPartition> MergePartitions(
+        IEnumerable<RetentionPartition> records, IEnumerable<RetentionPartition> roots)
+        => records.Concat(roots)
+            .Where(p => p.Name.Length > 0)
+            .DistinctBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p.Name, StringComparer.Ordinal)
+            .ToImmutableList();
 
     /// <summary>The most NodeType definitions read from one partition when listing the declared history windows.</summary>
     public const int TypeListLimit = 2000;
