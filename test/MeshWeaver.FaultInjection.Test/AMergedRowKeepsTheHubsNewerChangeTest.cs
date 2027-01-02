@@ -53,6 +53,27 @@ public class AMergedRowKeepsTheHubsNewerChangeTest(ITestOutputHelper output) : M
             && (sameField ? n.Name == "second" : n is { Name: "first", Category: "second" }), ct);
     }
 
+    /// <summary>The other hub's row 20 is handed to the hub only after it has taken over the newer, merged row, as a
+    /// read that answers late does (#10530). Memory and store keep both changes.</summary>
+    [Fact(Timeout = 120_000)]
+    public async Task AnOlderRowThatComesLate_IsNotTakenOver()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        MeshNode? other = null;
+        using var commits = Storage.LocalCommits.Where(c => c.Path == Path && c.Entity is MeshNode { Version: 20 })
+            .Subscribe(c => other = (MeshNode)c.Entity!);
+        var hub = await MergeWhileANewerChangeIsHeld(n => n with { Category = "second" }, afterTheMerge: false, ct);
+        bool Both(MeshNode n) => n is { Name: "first", Category: "second", Description: "the other hub" };
+        await BothHold(hub, Both, ct);
+
+        var held = await Mesh.ServiceProvider.GetRequiredService<AccessService>()
+            .RunAsSystem(() => hub.GetWorkspace().GetMeshNodeStream().AdoptPersisted(other!))
+            .Should().Emit("the hub answers", ct);
+
+        Both(held).Should().BeTrue($"the older row does not replace the newer state: v{held.Version}");
+        await BothHold(hub, Both, ct);
+    }
+
     /// <summary>The newer change adds nothing to the row (the other hub changed that field too): the hub still
     /// takes the merged row over.</summary>
     [Fact(Timeout = 120_000)]
@@ -112,9 +133,10 @@ public class AMergedRowKeepsTheHubsNewerChangeTest(ITestOutputHelper output) : M
                 Description = "the other hub", Version = 20, LastModified = DateTimeOffset.UtcNow,
             }, Mesh.JsonSerializerOptions).Should().Emit("the other hub's save is stored", ct);
 
-        var second = (afterTheMerge
-                // Inside the commit of the merged row, so before the save is answered and the row taken over.
-                ? Storage.LocalCommits.Where(c => c.Path == Path && c.Entity is MeshNode { Version: > 20 }).Take(1)
+        // The merged row is stored and its save not answered, so the hub cannot take the row over yet.
+        using var answers = afterTheMerge ? Storage.HoldWriteAnswers(Path) : null;
+        var second = (answers is not null
+                ? answers.Arrivals.Take(1)
                     .SelectMany(_ => Change(newer))
                 : Change(newer))
             .Replay();
@@ -124,6 +146,7 @@ public class AMergedRowKeepsTheHubsNewerChangeTest(ITestOutputHelper output) : M
         hold.Release();
         var confirmed = await second.Should().Within(TestTimeouts.Convergence).Emit("the newer change is confirmed", ct);
         confirmed.Version.Should().Be(12, "it was made before the hub took the merged row over");
+        answers?.Release();
         return hub;
     }
 
