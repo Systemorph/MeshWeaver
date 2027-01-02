@@ -65,6 +65,10 @@ internal static class PackageUpdateReconciler
     /// <see cref="InstallOriginBinding.Origin"/>, or for a record with no origin that this origin
     /// ADOPTS because no other watched origin lists the package. Null leaves the pass unbound — the
     /// registry lane, whose single configured registry is the consumer's trust root.</param>
+    /// <param name="mounted">The install origins this instance's configuration still declares as package
+    /// sources (<see cref="PackageSources.DeclaredOrigins"/>). An unbound pass leaves a package installed
+    /// from such a source alone, because that source's own pass updates it (MeshWeaver#9447). A bound
+    /// pass does not read it.</param>
     /// <returns>Cold observable completing when every candidate has been considered.</returns>
     public static IObservable<Unit> ReconcileInstalled(
         IMessageHub hub,
@@ -73,7 +77,8 @@ internal static class PackageUpdateReconciler
         IReadOnlyList<PackageManifest> candidates,
         string provenance,
         ILogger? logger,
-        InstallOriginBinding? binding = null)
+        InstallOriginBinding? binding = null,
+        IReadOnlySet<string>? mounted = null)
     {
         var storage = hub.ServiceProvider.GetService<IStorageAdapter>();
         if (storage is null || candidates.Count == 0)
@@ -100,7 +105,7 @@ internal static class PackageUpdateReconciler
         return DeclaredDisabledRetirement.RetiringInstalls(hub, logger)
             .SelectMany(retiring => candidates
                 .Select(pkg => ReconcileOne(
-                    hub, storage, meshService, accessService, source, sourceRef, pkg, provenance, logger, binding, retiring, listed))
+                    hub, storage, meshService, accessService, source, sourceRef, pkg, provenance, logger, binding, retiring, listed, mounted))
                 .ToObservable()
                 .Concat()
                 .DefaultIfEmpty(Unit.Default)
@@ -119,7 +124,8 @@ internal static class PackageUpdateReconciler
         ILogger? logger,
         InstallOriginBinding? binding,
         DeclaredDisabledRetirement.RetireState retiring,
-        IReadOnlySet<string>? listed)
+        IReadOnlySet<string>? listed,
+        IReadOnlySet<string>? mounted)
     {
         var recordPath = $"{PackageInstaller.InstalledPartition}/{pkg.Id}";
         return storage.Read(recordPath, hub.JsonSerializerOptions)
@@ -138,7 +144,7 @@ internal static class PackageUpdateReconciler
                 : DeclaredDisabledRetirement.IsRetiring(record, retiring)
                     ? Skip(pkg, retiring, logger)
                 : Decide(hub, meshService, accessService, source, sourceRef, pkg, record, recordPath,
-                    provenance, logger, binding, listed));
+                    provenance, logger, binding, listed, mounted));
     }
 
     private static IObservable<Unit> Skip(PackageManifest pkg, DeclaredDisabledRetirement.RetireState retiring, ILogger? logger)
@@ -164,7 +170,8 @@ internal static class PackageUpdateReconciler
         string provenance,
         ILogger? logger,
         InstallOriginBinding? binding,
-        IReadOnlySet<string>? listed)
+        IReadOnlySet<string>? listed,
+        IReadOnlySet<string>? mounted)
     {
         // 🚨 A LISTING without a hash is not evidence of a change — it is the ABSENCE of evidence,
         // and the two must not be confused. Without a `manifest.lock` the source states no content
@@ -262,6 +269,20 @@ internal static class PackageUpdateReconciler
         // a repository the package was not installed from is not an update of THIS install. After
         // the equality gate, so an unchanged module never costs a census of the watched origins;
         // before the floor gate, so a foreign candidate cannot even stamp a hold on the record.
+        // 🚨 The registry pass has no origin of its own to compare, so it asks the other way round
+        // (MeshWeaver#9447): a package installed from a repository this instance STILL mounts belongs to
+        // that mount. Taking the registry's build would prune the nodes only the mount ships and record
+        // the registry as the origin, after which the mount's own pass is the foreign one for good. A
+        // repository that is no longer mounted is a former source, and the registry takes over from it.
+        if (binding is null && record.Origin is { } origin && mounted?.Contains(origin) == true)
+        {
+            logger?.LogInformation(
+                "Package update: {Id} was installed from {Recorded}, which this instance still mounts; the "
+                + "registry's candidate {Candidate} is ignored (MeshWeaver#9447). Removing the mount hands the "
+                + "package to the registry. {Provenance}",
+                pkg.Id, origin, pkg.ModuleVersion, provenance);
+            return Observable.Return(Unit.Default);
+        }
         if (binding is null)
             return DecideBound(hub, meshService, accessService, source, sourceRef, pkg, record, recordPath,
                 provenance, logger, listed, pass);

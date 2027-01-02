@@ -12,6 +12,7 @@ using MeshWeaver.Mesh;
 using MeshWeaver.Mesh.Security;
 using MeshWeaver.Mesh.Services;
 using MeshWeaver.Messaging;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -916,6 +917,12 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
                 }));
     }
 
+    /// <summary>The install origins this instance's configuration mounts, read anew for every pass.</summary>
+    internal ImmutableHashSet<string> MountedOrigins() =>
+        hub.ServiceProvider.GetService<IConfiguration>() is { } configuration
+            ? PackageSources.DeclaredOrigins(configuration)
+            : [];
+
     /// <summary>The reconcile proper — the content lane, then the module lane — followed by the
     /// ledger entry recording that it completed and how it was reached.</summary>
     private IObservable<Unit> ReconcileFromFeed(
@@ -932,7 +939,8 @@ public sealed class RegistryUpdateReconciler : IHostedService, IDisposable
             + "records against them ({Via}).",
             name, packages.Count, gitRef, via);
         return PackageUpdateReconciler.ReconcileInstalled(
-                hub, source, gitRef, packages, $"Served by registry '{name}'", logger)
+                hub, source, gitRef, packages, $"Served by registry '{name}'", logger,
+                mounted: MountedOrigins())
             // The MODULE lane of the same reconcile (#1664): for installed packages that declare a
             // compiled module, consult the registry's bundle index and land what is newer FOR THE
             // RUNNING framework. AFTER the content reconcile, so a content update and its module
